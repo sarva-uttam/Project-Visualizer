@@ -2,16 +2,7 @@
 import type { Segment } from '../shared/segments.ts';
 import { defaultSpeakers, type Speaker } from '../shared/speakers.ts';
 import { DEFAULT_SCENE, type SceneSettings } from '../shared/scene.ts';
-import type { ProjectInfo, SpeakerAnalysis } from './api.ts';
-
-export type ListenSource = 'processed' | 'original';
-
-export interface RenderState {
-  readonly status: 'idle' | 'pending' | 'ready' | 'error';
-  readonly version: number | null;
-  readonly analysis: readonly SpeakerAnalysis[];
-  readonly error: string | null;
-}
+import type { ProjectInfo } from './api.ts';
 
 export interface AppState {
   readonly project: ProjectInfo | null;
@@ -19,8 +10,6 @@ export interface AppState {
   readonly segments: readonly Segment[];
   readonly scene: SceneSettings;
   readonly selectedId: string | null;
-  readonly listen: ListenSource;
-  readonly render: RenderState;
   /** Speaker that newly marked turns are assigned to (null = unassigned). */
   readonly markSpeakerId: string | null;
   readonly markIn: number | null;
@@ -32,8 +21,6 @@ export const initialState: AppState = {
   segments: [],
   scene: DEFAULT_SCENE,
   selectedId: null,
-  listen: 'processed',
-  render: { status: 'idle', version: null, analysis: [], error: null },
   markSpeakerId: 'host',
   markIn: null,
 };

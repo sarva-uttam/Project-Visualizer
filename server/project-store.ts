@@ -1,24 +1,19 @@
 // On-disk project storage under data/projects/<id>/. Everything stays local.
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, readdir, rm, writeFile, rename } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile, rename } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { loadImage } from '@napi-rs/canvas';
-import { decodeWav, encodeWav16, mixToMono, type PcmAudio } from '../src/shared/wav.ts';
+import { decodeWav, mixToMono, type PcmAudio } from '../src/shared/wav.ts';
 import { buildVisualData, serializeVisual } from '../src/shared/visual.ts';
-import type { Segment } from '../src/shared/segments.ts';
-import type { Speaker } from '../src/shared/speakers.ts';
+import { detectImageType, sanitizeFilename } from '../src/shared/files.ts';
 import { ffmpeg, probe } from './ffmpeg.ts';
-import { renderProcessed, SliceCache, type SpeakerAnalysis } from './audio/process.ts';
 
 export const SAMPLE_RATE = 48000;
 const MAX_CHANNELS = 2;
-const KEEP_RENDER_VERSIONS = 3;
-/** Audio is processed in memory (measured ~1.3 GB peak for 10 min of stereo), so cap the length. */
+/** Audio is held in memory, so cap the length. */
 export const MAX_DURATION_SECONDS = 30 * 60;
 const ID_PATTERN = /^[0-9a-f-]{36}$/;
-
-export type ArtworkType = 'jpg' | 'png' | 'webp';
 
 export interface ProjectMeta {
   readonly id: string;
@@ -26,20 +21,27 @@ export interface ProjectMeta {
   readonly duration: number;
   readonly sampleRate: number;
   readonly channels: number;
-  readonly artwork: { readonly file: string; readonly version: number; readonly width: number; readonly height: number } | null;
-  readonly renderVersion: number;
+  readonly artwork: StoredImage | null;
+  /** Small logo drawn at the bottom right; separate from the full-canvas artwork. */
+  readonly trademark?: StoredImage | null;
+  /** Only in projects saved by older versions (voice processing); ignored. */
+  readonly renderVersion?: number;
 }
 
-export interface RenderOutcome {
+export interface StoredImage {
+  readonly file: string;
   readonly version: number;
-  readonly analysis: SpeakerAnalysis[];
-  readonly processedTurns: number;
+  readonly width: number;
+  readonly height: number;
 }
+
+export type ImageKind = 'artwork' | 'trademark';
+
+const ORIGINAL_VISUAL = 'visual-original.bin';
 
 interface LoadedAudio {
   readonly audio: PcmAudio;
   readonly mono: Float32Array;
-  readonly cache: SliceCache;
 }
 
 export class UserError extends Error {
@@ -82,6 +84,7 @@ export class ProjectStore {
       const wav = join(dir, 'original.wav');
       await ffmpeg(['-y', '-i', source, '-vn', '-ar', String(SAMPLE_RATE), '-ac', String(channels), '-c:a', 'pcm_s16le', wav]);
       const loaded = await this.loadAudio(id);
+      await writeAtomic(join(dir, ORIGINAL_VISUAL), serializeVisual(buildVisualData(loaded.mono, SAMPLE_RATE)));
       const duration = loaded.audio.channels[0].length / SAMPLE_RATE;
       if (duration < 0.5) throw new UserError('The recording is too short (under half a second).');
       const meta: ProjectMeta = {
@@ -91,7 +94,7 @@ export class ProjectStore {
         sampleRate: SAMPLE_RATE,
         channels,
         artwork: null,
-        renderVersion: 0,
+        trademark: null,
       };
       await this.writeMeta(meta);
       return meta;
@@ -117,7 +120,7 @@ export class ProjectStore {
     const hit = this.audio.get(id);
     if (hit) return hit;
     const audio = decodeWav(await readFile(join(this.dir(id), 'original.wav')));
-    const loaded = { audio, mono: mixToMono(audio.channels), cache: new SliceCache() };
+    const loaded = { audio, mono: mixToMono(audio.channels) };
     this.audio.clear(); // keep only one project's audio in memory
     this.audio.set(id, loaded);
     return loaded;
@@ -147,69 +150,63 @@ export class ProjectStore {
     return next;
   }
 
-  /** Renders processed audio + waveform data. */
-  render(id: string, speakers: readonly Speaker[], segments: readonly Segment[]): Promise<RenderOutcome> {
-    return this.serialize(id, () => this.renderNow(id, speakers, segments));
+  /** Waveform data for the imported audio, built at import. */
+  originalVisualFile(id: string): string {
+    const file = join(this.dir(id), ORIGINAL_VISUAL);
+    if (!existsSync(file)) throw new UserError('Waveform data for the original audio is missing. Please import the MP3 again.', 404);
+    return file;
   }
 
-  private async renderNow(id: string, speakers: readonly Speaker[], segments: readonly Segment[]): Promise<RenderOutcome> {
-    const { audio, mono, cache } = await this.loadAudio(id);
-    const result = await renderProcessed(audio, mono, speakers, segments, cache);
-    const meta = await this.meta(id);
-    const version = meta.renderVersion + 1;
-    const dir = this.dir(id);
-    const processed: PcmAudio = { sampleRate: audio.sampleRate, channels: result.channels };
-    await writeAtomic(join(dir, `processed-${version}.wav`), encodeWav16(processed));
-    await writeAtomic(join(dir, `visual-${version}.bin`), serializeVisual(buildVisualData(mixToMono(result.channels), audio.sampleRate)));
-    await this.writeMeta({ ...meta, renderVersion: version });
-    await this.pruneRenders(id, version);
-    return { version, analysis: result.analysis, processedTurns: result.processedTurns };
+  /** The decoded audio and its waveform data: what plays in the editor and goes into the MP4. */
+  originalFiles(id: string): { wav: string; visual: string } {
+    const wav = join(this.dir(id), 'original.wav');
+    if (!existsSync(wav)) throw new UserError('The decoded audio is missing. Please import the MP3 again.', 404);
+    return { wav, visual: this.originalVisualFile(id) };
   }
 
-  private async pruneRenders(id: string, current: number): Promise<void> {
-    const dir = this.dir(id);
-    for (const name of await readdir(dir)) {
-      const match = /^(?:processed|visual)-(\d+)\.(?:wav|bin)$/.exec(name);
-      if (match && Number(match[1]) <= current - KEEP_RENDER_VERSIONS) await rm(join(dir, name), { force: true });
-    }
-  }
-
-  renderFiles(id: string, version: number): { wav: string; visual: string } {
-    if (!Number.isInteger(version) || version < 1) throw new UserError('Invalid render version', 404);
-    const dir = this.dir(id);
-    const files = { wav: join(dir, `processed-${version}.wav`), visual: join(dir, `visual-${version}.bin`) };
-    if (!existsSync(files.wav) || !existsSync(files.visual)) throw new UserError('That processed version is no longer available. Wait for processing to finish and try again.', 409);
-    return files;
-  }
-
-  async setArtwork(id: string, bytes: Uint8Array): Promise<ProjectMeta> {
+  /** Stores (or replaces) the artwork or trademark image. The bytes are kept as uploaded, so PNG/WebP transparency survives. */
+  async setImage(id: string, kind: ImageKind, bytes: Uint8Array): Promise<ProjectMeta> {
     await this.meta(id);
     const type = detectImageType(bytes);
-    if (!type) throw new UserError('Artwork must be a JPG, PNG or WebP image.');
+    if (!type) throw new UserError(`${label(kind)} must be a JPG, PNG or WebP image.`);
     const image = await loadImage(Buffer.from(bytes)).catch(() => null);
     if (!image || image.width < 1 || image.height < 1) throw new UserError('This image could not be read. Try exporting it again as JPG or PNG.');
     return this.serialize(id, async () => {
       const meta = await this.meta(id);
       const dir = this.dir(id);
-      const version = (meta.artwork?.version ?? 0) + 1;
-      const file = `artwork-${version}.${type}`;
+      const previous = meta[kind] ?? null;
+      const version = (previous?.version ?? 0) + 1;
+      const file = `${kind}-${version}.${type}`;
       await writeAtomic(join(dir, file), bytes);
-      const next: ProjectMeta = { ...meta, artwork: { file, version, width: image.width, height: image.height } };
+      const next: ProjectMeta = { ...meta, [kind]: { file, version, width: image.width, height: image.height } };
       await this.writeMeta(next);
-      if (meta.artwork) await rm(join(dir, meta.artwork.file), { force: true });
+      if (previous) await rm(join(dir, previous.file), { force: true });
       return next;
     });
   }
 
-  clearArtwork(id: string): Promise<ProjectMeta> {
+  clearImage(id: string, kind: ImageKind): Promise<ProjectMeta> {
     return this.serialize(id, async () => {
       const meta = await this.meta(id);
-      const next: ProjectMeta = { ...meta, artwork: null };
+      const previous = meta[kind] ?? null;
+      const next: ProjectMeta = { ...meta, [kind]: null };
       await this.writeMeta(next);
-      if (meta.artwork) await rm(join(this.dir(id), meta.artwork.file), { force: true });
+      if (previous) await rm(join(this.dir(id), previous.file), { force: true });
       return next;
     });
   }
+
+  setArtwork(id: string, bytes: Uint8Array): Promise<ProjectMeta> {
+    return this.setImage(id, 'artwork', bytes);
+  }
+
+  clearArtwork(id: string): Promise<ProjectMeta> {
+    return this.clearImage(id, 'artwork');
+  }
+}
+
+function label(kind: ImageKind): string {
+  return kind === 'artwork' ? 'Artwork' : 'The trademark image';
 }
 
 /** Writes to a uniquely named temp file, then renames, so readers never see a half-written file. */
@@ -222,19 +219,4 @@ async function writeAtomic(file: string, data: Uint8Array | string): Promise<voi
     await rm(tmp, { force: true });
     throw err;
   }
-}
-
-export function detectImageType(bytes: Uint8Array): ArtworkType | null {
-  if (bytes.length < 12) return null;
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'jpg';
-  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'png';
-  const ascii = (a: number, b: number): string => String.fromCharCode(...bytes.subarray(a, b));
-  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'webp';
-  return null;
-}
-
-export function sanitizeFilename(name: string): string {
-  const base = name.split(/[\\/]/).pop() ?? 'audio.mp3';
-  const cleaned = base.replace(/[^\w .()-]/g, '_').slice(0, 120);
-  return cleaned || 'audio.mp3';
 }

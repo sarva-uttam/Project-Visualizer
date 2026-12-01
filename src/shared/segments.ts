@@ -5,7 +5,7 @@ export interface Segment {
   readonly id: string;
   readonly start: number;
   readonly end: number;
-  /** null = unassigned (always left in the original voice). */
+  /** null = unassigned. */
   readonly speakerId: string | null;
   /** true = people talk over each other here; keep the original audio. */
   readonly overlap: boolean;
@@ -95,7 +95,7 @@ export function deleteSegment(segments: readonly Segment[], id: string): Segment
   return segments.filter((s) => s.id !== id);
 }
 
-/** Turns of a removed speaker become unassigned (original voice). */
+/** Turns of a removed speaker become unassigned. */
 export function unassignSpeaker(segments: readonly Segment[], speakerId: string): Segment[] {
   return segments.map((s) => (s.speakerId === speakerId ? { ...s, speakerId: null } : s));
 }

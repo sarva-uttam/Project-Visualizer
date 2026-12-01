@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
     <title>Conversation Visualizer</title>
     <link rel="stylesheet" href="/src/client/styles.css" />
   </head>
@@ -19,7 +20,7 @@
         Choose MP3…
         <input id="audio-input" type="file" accept=".mp3,audio/mpeg" hidden />
       </label>
-      <p class="hint">The file is decoded and processed by a local server on this machine. Nothing is uploaded to the internet.</p>
+      <p class="hint" id="privacy-note"></p>
       <p class="error" id="import-error" role="alert"></p>
     </section>
 
@@ -36,11 +37,6 @@
         <div class="transport">
           <button id="play" class="button primary" title="Play / pause (Space)">Play</button>
           <span id="time" class="time">0:00.0 / 0:00.0</span>
-          <div class="ab" role="group" aria-label="Listen to">
-            <button id="listen-processed" class="seg-btn active">Processed</button>
-            <button id="listen-original" class="seg-btn">Original</button>
-          </div>
-          <span id="render-status" class="render-status"></span>
         </div>
       </section>
 

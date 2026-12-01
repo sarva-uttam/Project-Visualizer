@@ -1,13 +1,16 @@
 // Inspects an exported MP4 and checks it against the requirements:
 // 1080x1920, H.264 (yuv420p), AAC, 30 fps, durations, stream start times,
-// a flat waveform during silence, and audio/video sync (the waveform starts
-// moving on the same frame the exported audio starts sounding).
+// a flat waveform during silence, and audio/video sync (new peaks appear at
+// the right end of the scrolling timeline on the same frame the exported
+// audio starts sounding), and that the line runs edge to edge across the frame.
+// Motion is measured in the newest part of the timeline only, because older
+// speech stays visible as history while it scrolls to the left.
 //
 // Usage: node scripts/verify-export.ts <file.mp4> [fixture.json]
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { ffmpeg, probe } from '../server/ffmpeg.ts';
-import { CANVAS_HEIGHT, CANVAS_WIDTH, DEFAULT_SCENE, FPS, waveformGeometry, type WaveformStyle } from '../src/shared/scene.ts';
+import { CANVAS_HEIGHT, CANVAS_WIDTH, DEFAULT_SCENE, FPS, TIMELINE_PX_PER_SECOND, waveformGeometry, type WaveformStyle } from '../src/shared/scene.ts';
 
 export interface Check {
   readonly name: string;
@@ -30,6 +33,11 @@ const MOVING_PX = 6;
 const FLAT_PX = 3;
 const AUDIO_ONSET_LEVEL = 0.01;
 const SYNC_TOLERANCE_FRAMES = 2;
+/** The line must be this much brighter than the background just above it, at both edges. */
+const EDGE_CONTRAST = 60;
+const EDGE_PROBE_PX = 4;
+/** Seconds of the newest audio (at the right end of the timeline) inspected for motion. */
+const RECENT_SECONDS = 0.4;
 
 interface Band {
   readonly x: number;
@@ -43,8 +51,8 @@ function waveformBand(style: WaveformStyle): Band {
   const pad = style.thickness * 4 + 4;
   const y = Math.max(0, Math.floor(g.y - g.amplitude - pad));
   const h = Math.min(CANVAS_HEIGHT - y, Math.ceil(2 * (g.amplitude + pad)));
-  const x = Math.max(0, Math.floor(g.x0 - pad));
-  const w = Math.min(CANVAS_WIDTH - x, Math.ceil(g.x1 - g.x0 + 2 * pad));
+  const x = Math.max(0, Math.floor(g.x1 - RECENT_SECONDS * TIMELINE_PX_PER_SECOND));
+  const w = Math.min(CANVAS_WIDTH - x, Math.ceil(g.x1 - x + pad));
   return { x: x - (x % 2), y: y - (y % 2), w: w - (w % 2), h: h - (h % 2) };
 }
 
@@ -74,6 +82,22 @@ async function decodeBandFrames(file: string, band: Band): Promise<Uint8Array[]>
   const frames: Uint8Array[] = [];
   for (let off = 0; off + size <= stdout.length; off += size) frames.push(new Uint8Array(stdout.buffer, stdout.byteOffset + off, size));
   return frames;
+}
+
+/** Grey levels of full-width rows around the baseline at time t (rows y-30 .. y+30). */
+async function decodeRows(file: string, t: number, y: number): Promise<{ rows: Uint8Array; top: number; height: number }> {
+  const top = Math.max(0, y - 30);
+  const height = 60;
+  const vf = `fps=${FPS}:start_time=0,select=eq(n\\,${Math.round(t * FPS)}),crop=${CANVAS_WIDTH}:${height}:0:${top}`;
+  const { stdout } = await ffmpeg(['-i', file, '-map', '0:v:0', '-vf', vf, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1']);
+  return { rows: new Uint8Array(stdout.buffer, stdout.byteOffset, stdout.byteLength), top, height };
+}
+
+/** Brightest pixel in column x near the baseline minus the background 25 px above it. */
+function lineContrast(d: { rows: Uint8Array; top: number }, x: number, y: number): number {
+  let line = 0;
+  for (let yy = y - 3; yy <= y + 3; yy++) line = Math.max(line, d.rows[(yy - d.top) * CANVAS_WIDTH + x]);
+  return line - d.rows[(y - 25 - d.top) * CANVAS_WIDTH + x];
 }
 
 async function decodeAudio(file: string): Promise<Float32Array> {
@@ -112,12 +136,20 @@ export async function verifyExport(file: string, opts: VerifyOptions): Promise<{
   const extents = frames.map((f) => motionExtent(f, reference, band));
 
   for (const [a, b] of opts.silences) {
-    // Allow the waveform's release (it settles over ~0.6 s) before requiring a flat line.
-    const from = Math.ceil((a + 0.7) * FPS);
+    // Allow the release (~0.6 s) plus the inspected strip to fill with silent audio.
+    const from = Math.min(Math.ceil((a + 0.7 + RECENT_SECONDS) * FPS), Math.floor(b * FPS) - 1);
     const to = Math.floor(b * FPS) - 1;
     const worst = Math.max(0, ...extents.slice(from, to + 1));
     add(`waveform flat during silence ${a.toFixed(2)}–${b.toFixed(2)} s`, worst <= FLAT_PX, `max movement ${worst}px over frames ${from}–${to}`);
   }
+  const style = opts.waveform ?? DEFAULT_SCENE.waveform;
+  const lineY = Math.round(waveformGeometry(style).y);
+  const quietT = opts.silences.length ? (opts.silences[0][0] + opts.silences[0][1]) / 2 + 0.35 : 0;
+  const rows = await decodeRows(file, quietT, lineY);
+  const left = Math.min(...Array.from({ length: EDGE_PROBE_PX }, (_v, x) => lineContrast(rows, x, lineY)));
+  const right = Math.min(...Array.from({ length: EDGE_PROBE_PX }, (_v, i) => lineContrast(rows, CANVAS_WIDTH - 1 - i, lineY)));
+  add('waveform line runs edge to edge', left >= EDGE_CONTRAST && right >= EDGE_CONTRAST, `contrast at left edge ${left}, right edge ${right} (frame at ${quietT.toFixed(2)} s)`);
+
   const speaking = extents.filter((e) => e >= MOVING_PX).length;
   add('waveform moves during speech', speaking > frames.length * 0.3, `${speaking} of ${frames.length} frames show movement`);
 

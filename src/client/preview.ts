@@ -1,19 +1,28 @@
 // Live 9:16 preview. Uses the same drawBase/composeFrame code as the export,
-// at the same 1080x1920 resolution, driven by the audio element's clock.
+// at the same 1080x1920 resolution, driven by the audio element's clock. The
+// waveform follows whichever track is audible (Original or Processed).
 import { CANVAS_HEIGHT, CANVAS_WIDTH, artworkRect, type SceneSettings } from '../shared/scene.ts';
 import { composeFrame, drawBase, type DrawContext } from '../shared/draw.ts';
 import type { VisualData } from '../shared/visual.ts';
+import { loadOverlayFont } from './overlay-font.ts';
 
 export interface PreviewSource {
   scene(): SceneSettings;
   time(): number;
+  /** Waveform data of the track that is audible right now. */
   visual(): VisualData | null;
+  /** Changes whenever visual() would return different data (track switch or new render). */
+  visualKey(): string;
 }
+
+export type PreviewImage = 'artwork' | 'trademark';
 
 export class Preview {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly base = document.createElement('canvas');
-  private artwork: HTMLImageElement | null = null;
+  private readonly images: Record<PreviewImage, HTMLImageElement | null> = { artwork: null, trademark: null };
+  private fontReady = false;
+  private fontError: string | null = null;
   private baseKey = '';
   private lastFrameKey = '';
   private readonly canvas: HTMLCanvasElement;
@@ -30,6 +39,14 @@ export class Preview {
     this.base.width = CANVAS_WIDTH;
     this.base.height = CANVAS_HEIGHT;
     this.installPanning();
+    loadOverlayFont()
+      .then(() => {
+        this.fontReady = true;
+        this.baseKey = '';
+      })
+      .catch((err: unknown) => {
+        this.fontError = err instanceof Error ? err.message : String(err);
+      });
     const loop = (): void => {
       this.draw();
       requestAnimationFrame(loop);
@@ -37,39 +54,46 @@ export class Preview {
     requestAnimationFrame(loop);
   }
 
-  async setArtwork(url: string | null): Promise<void> {
+  async setImage(kind: PreviewImage, url: string | null): Promise<void> {
     if (!url) {
-      this.artwork = null;
+      this.images[kind] = null;
     } else {
       const img = new Image();
       img.src = url;
       await img.decode();
-      this.artwork = img;
+      this.images[kind] = img;
     }
     this.baseKey = '';
   }
 
-  hasArtwork(): boolean {
-    return this.artwork !== null;
+  private get artwork(): HTMLImageElement | null {
+    return this.images.artwork;
+  }
+
+  /** Why the text overlay cannot be drawn, if the font failed to load. */
+  get overlayProblem(): string | null {
+    return this.fontError;
   }
 
   private draw(): void {
     const scene = this.source.scene();
-    const baseKey = JSON.stringify([scene.background, scene.vignette, scene.framing, this.artwork?.src ?? '']);
+    // Text waits for the bundled font, so preview and export always use the same one.
+    const text = this.fontReady ? scene.text : '';
+    const baseKey = JSON.stringify([scene.background, scene.vignette, scene.framing, scene.waveform, scene.trademarkOpacity, text, this.artwork?.src ?? '', this.images.trademark?.src ?? '']);
     if (baseKey !== this.baseKey) {
       const baseCtx = this.base.getContext('2d') as unknown as DrawContext<HTMLImageElement>;
-      drawBase(baseCtx, scene, this.artwork);
+      drawBase(baseCtx, { ...scene, text }, this.artwork, this.images.trademark);
       this.baseKey = baseKey;
     }
     const t = this.source.time();
     const visual = this.source.visual();
-    const frameKey = `${baseKey}|${JSON.stringify(scene.waveform)}|${t}|${visual?.env.length ?? 0}|${visual?.duration ?? 0}`;
+    const frameKey = `${baseKey}|${JSON.stringify(scene.waveform)}|${t}|${this.source.visualKey()}`;
     if (frameKey === this.lastFrameKey) return;
     this.lastFrameKey = frameKey;
     composeFrame(this.ctx as unknown as DrawContext<HTMLCanvasElement>, this.base, scene, visual, t);
   }
 
-  /** Forces a redraw (e.g. after a new processed render arrives). */
+  /** Forces a redraw (e.g. after new waveform data arrives). */
   invalidate(): void {
     this.lastFrameKey = '';
   }

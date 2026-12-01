@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { createCanvas } from '@napi-rs/canvas';
 import { startServer } from '../server/main.ts';
 import { ffmpeg } from '../server/ffmpeg.ts';
-import { FIXTURE_TURNS, writeFixture } from '../scripts/make-fixture.ts';
+import { writeFixture } from '../scripts/make-fixture.ts';
 import { optionsFromFixture, verifyExport } from '../scripts/verify-export.ts';
 
 let server: Server;
@@ -24,18 +24,11 @@ const json = async (res: Response): Promise<Record<string, unknown>> => (await r
 const post = (path: string, body: BodyInit, headers: Record<string, string> = {}): Promise<Response> =>
   fetch(`${base}${path}`, { method: 'POST', body, headers: { ...H, ...headers } });
 
-const SPEAKERS = [
-  { id: 'host', role: 'host', name: 'Host', broadcast: true, bypass: false },
-  { id: 'g1', role: 'guest', name: 'Amara', preset: 'woman', intensity: 0.6, bypass: false },
-  { id: 'g2', role: 'guest', name: 'Bilal', preset: 'man', intensity: 0.6, bypass: false },
-];
-const SEGMENTS = FIXTURE_TURNS.map((t, i) => ({
-  id: `s${i}`,
-  start: t.start,
-  end: t.end,
-  speakerId: ({ host: 'host', guestA: 'g1', guestB: 'g2', overlap: 'host' } as Record<string, string>)[t.speaker],
-  overlap: t.speaker === 'overlap',
-}));
+/** Decodes a file's audio to mono 48 kHz floats. */
+async function monoPcm(file: string): Promise<Float32Array> {
+  const { stdout } = await ffmpeg(['-i', file, '-vn', '-ac', '1', '-ar', '48000', '-f', 'f32le', 'pipe:1']);
+  return new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.byteLength));
+}
 
 async function waitForJob(id: string): Promise<Record<string, unknown>> {
   for (;;) {
@@ -221,28 +214,22 @@ describe('import', () => {
   });
 });
 
-describe('processing and artwork', () => {
-  test('rejects a body that is not JSON', async () => {
-    const res = await post(`/api/projects/${projectId}/render`, 'not json', { 'content-type': 'application/json' });
-    expect(res.status).toBe(400);
-    expect((await json(res)).error).toMatch(/JSON/);
-  });
-
-  test('rejects malformed speakers/segments', async () => {
+describe('projects and artwork', () => {
+  test('there is no voice-processing API any more', async () => {
     const res = await post(`/api/projects/${projectId}/render`, JSON.stringify({ speakers: [], segments: [] }), { 'content-type': 'application/json' });
-    expect(res.status).toBe(400);
-    expect((await json(res)).error).toMatch(/host/);
+    expect(res.status).toBe(404);
+    expect((await fetch(`${base}/api/projects/${projectId}/processed/1`)).status).toBe(404);
   });
 
-  test('renders processed audio and waveform data', async () => {
-    const res = await post(`/api/projects/${projectId}/render`, JSON.stringify({ speakers: SPEAKERS, segments: SEGMENTS }), { 'content-type': 'application/json' });
+  test('a project saved by an older version (with renderVersion) still loads', async () => {
+    const file = join(dir, 'data', 'projects', projectId, 'meta.json');
+    const meta = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    writeFileSync(file, JSON.stringify({ ...meta, renderVersion: 7 }));
+    const res = await fetch(`${base}/api/projects/${projectId}`);
     expect(res.status).toBe(200);
-    const out = await json(res);
-    expect(out.version).toBe(1);
-    expect(out.processedTurns).toBe(SEGMENTS.filter((s) => !s.overlap).length);
-    const wav = await fetch(`${base}/api/projects/${projectId}/processed/1`);
-    expect(wav.status).toBe(200);
-    expect(Number(wav.headers.get('content-length'))).toBe(44 + 23 * 48000 * 2);
+    const info = await json(res);
+    expect(info.id).toBe(projectId);
+    expect('renderVersion' in info).toBe(false);
   });
 
   test('accepts JPG/PNG/WebP artwork, rejects other files, and supports replace + remove', async () => {
@@ -266,11 +253,17 @@ describe('processing and artwork', () => {
 describe('export', () => {
   const scene = { background: 'black', vignette: 0.85, framing: { zoom: 1.2, offsetX: 0.3, offsetY: 0 } };
 
+  test('rejects a body that is not JSON', async () => {
+    const res = await post(`/api/projects/${projectId}/export`, 'not json', { 'content-type': 'application/json' });
+    expect(res.status).toBe(400);
+    expect((await json(res)).error).toMatch(/JSON/);
+  });
+
   test('can be cancelled, leaving no file', async () => {
-    const start = await post(`/api/projects/${projectId}/export`, JSON.stringify({ renderVersion: 1, scene }), { 'content-type': 'application/json' });
+    const start = await post(`/api/projects/${projectId}/export`, JSON.stringify({ scene }), { 'content-type': 'application/json' });
     expect(start.status).toBe(202);
     const job = await json(start);
-    const second = await post(`/api/projects/${projectId}/export`, JSON.stringify({ renderVersion: 1, scene }), { 'content-type': 'application/json' });
+    const second = await post(`/api/projects/${projectId}/export`, JSON.stringify({ scene }), { 'content-type': 'application/json' });
     expect(second.status).toBe(409); // one export at a time per project
     await fetch(`${base}/api/exports/${job.id}`, { method: 'DELETE', headers: H });
     const done = await waitForJob(job.id as string);
@@ -278,33 +271,8 @@ describe('export', () => {
     expect((await fetch(`${base}/api/exports/${job.id}/file`)).status).toBe(404);
   });
 
-  test('refuses to export anything but the latest processed version', async () => {
-    for (const version of [99, 0]) {
-      const res = await post(`/api/projects/${projectId}/export`, JSON.stringify({ renderVersion: version, scene }), { 'content-type': 'application/json' });
-      expect(res.status).toBe(409);
-      expect((await json(res)).error).toMatch(/still being processed/);
-    }
-  });
-
-  test('a render and an artwork upload at the same time do not overwrite each other', async () => {
-    const before = await json(await fetch(`${base}/api/projects/${projectId}`));
-    const canvas = createCanvas(640, 480);
-    canvas.getContext('2d').fillRect(0, 0, 640, 480);
-    const [renderRes, artRes] = await Promise.all([
-      post(`/api/projects/${projectId}/render`, JSON.stringify({ speakers: SPEAKERS, segments: SEGMENTS }), { 'content-type': 'application/json' }),
-      fetch(`${base}/api/projects/${projectId}/artwork`, { method: 'PUT', body: new Blob([new Uint8Array(canvas.toBuffer('image/png'))]), headers: H }),
-    ]);
-    expect(renderRes.status).toBe(200);
-    expect(artRes.status).toBe(200);
-    const after = await json(await fetch(`${base}/api/projects/${projectId}`));
-    expect(after.renderVersion).toBe((before.renderVersion as number) + 1);
-    expect(after.artwork).toMatchObject({ width: 640, height: 480 });
-    expect((await json(renderRes)).version).toBe(after.renderVersion);
-  });
-
   test('produces a verified 1080x1920 H.264/AAC MP4 in sync with the audio', async () => {
-    const { renderVersion } = await json(await fetch(`${base}/api/projects/${projectId}`));
-    const start = await json(await post(`/api/projects/${projectId}/export`, JSON.stringify({ renderVersion, scene }), { 'content-type': 'application/json' }));
+    const start = await json(await post(`/api/projects/${projectId}/export`, JSON.stringify({ scene }), { 'content-type': 'application/json' }));
     expect(start.totalFrames).toBe(690);
     const job = await waitForJob(start.id as string);
     expect(job).toMatchObject({ status: 'done', framesDone: 690, error: null });
@@ -316,6 +284,19 @@ describe('export', () => {
     const report = await verifyExport(mp4, optionsFromFixture(meta));
     for (const c of report.checks) expect.soft(c.pass, `${c.name}: ${c.detail}`).toBe(true);
     expect(report.pass).toBe(true);
+
+    // The MP4 carries the imported audio unchanged (apart from AAC coding), with no offset.
+    const original = await monoPcm(join(dir, 'data', 'projects', projectId, 'original.wav'));
+    const exported = await monoPcm(mp4);
+    const n = Math.min(original.length, exported.length);
+    let dot = 0, ea = 0, eb = 0;
+    for (let i = 0; i < n; i++) {
+      dot += original[i] * exported[i];
+      ea += original[i] * original[i];
+      eb += exported[i] * exported[i];
+    }
+    expect(dot / Math.sqrt(ea * eb)).toBeGreaterThan(0.98);
+    expect(Math.abs(10 * Math.log10(eb / ea))).toBeLessThan(0.5); // same loudness (dB)
 
     // Negative control: shift the audio by 250 ms; the sync check must fail.
     const shifted = join(dir, 'shifted.mp4');

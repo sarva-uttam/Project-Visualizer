@@ -96,10 +96,6 @@ body {
 
 .transport { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center; }
 .time { font-family: var(--font-mono); font-size: 13px; min-width: 120px; text-align: center; }
-.render-status { font-size: 12px; color: var(--muted); }
-.render-status.pending { color: var(--accent); }
-.render-status.ready { color: var(--ok); }
-.render-status.error { color: var(--danger); }
 
 .button {
   display: inline-flex;
