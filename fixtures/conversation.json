@@ -1,0 +1,51 @@
+{
+  "description": "Synthetic conversation: host 115 Hz, guestA 195 Hz, guestB 140 Hz, 2 s pause, 1 s overlap",
+  "sampleRate": 48000,
+  "duration": 23,
+  "f0": {
+    "host": 115,
+    "guestA": 195,
+    "guestB": 140
+  },
+  "turns": [
+    {
+      "speaker": "host",
+      "start": 0.5,
+      "end": 4
+    },
+    {
+      "speaker": "guestA",
+      "start": 4.25,
+      "end": 7.5
+    },
+    {
+      "speaker": "host",
+      "start": 7.75,
+      "end": 10.5
+    },
+    {
+      "speaker": "guestB",
+      "start": 12.5,
+      "end": 15.5
+    },
+    {
+      "speaker": "guestA",
+      "start": 15.75,
+      "end": 18
+    },
+    {
+      "speaker": "overlap",
+      "start": 18.25,
+      "end": 19.25
+    },
+    {
+      "speaker": "host",
+      "start": 19.5,
+      "end": 22
+    }
+  ],
+  "pause": {
+    "start": 10.5,
+    "end": 12.5
+  }
+}
