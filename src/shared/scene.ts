@@ -1,6 +1,7 @@
 // Portrait canvas settings and layout math, shared by the browser preview and
 // the server-side MP4 export so both produce the same composition.
 import { clamp } from './segments.ts';
+import type { TimelineLayout } from './visual.ts';
 
 export const CANVAS_WIDTH = 1080;
 export const CANVAS_HEIGHT = 1920;
@@ -21,7 +22,7 @@ export interface ArtworkFraming {
 }
 
 export interface WaveformStyle {
-  /** Fraction of canvas width. */
+  /** Width of the moving timeline as a fraction of canvas width, centred; the baseline always spans the full width. */
   readonly widthFraction: number;
   /** Fraction of canvas height, measured up from the bottom edge. */
   readonly positionFromBottom: number;
@@ -38,23 +39,39 @@ export interface SceneSettings {
   readonly vignette: number;
   readonly framing: ArtworkFraming;
   readonly waveform: WaveformStyle;
+  /** Text drawn at the top left of the canvas; '' draws nothing. Line breaks are kept. */
+  readonly text: string;
+  /** 0..1 opacity of the bottom-right trademark image (its own transparency is kept). */
+  readonly trademarkOpacity: number;
 }
 
 export const DEFAULT_SCENE: SceneSettings = {
   background: 'black',
   vignette: 0.85,
   framing: { zoom: 1, offsetX: 0, offsetY: 0 },
-  waveform: { widthFraction: 1 / 3, positionFromBottom: 1 / 3, color: '#FFFFFF', thickness: 4, height: 0.05 },
+  waveform: { widthFraction: 0.9, positionFromBottom: 1 / 3, color: '#FFFFFF', thickness: 4, height: 0.05 },
+  text: '',
+  trademarkOpacity: 0.85,
 };
+
+export const MAX_OVERLAY_TEXT_CHARS = 300;
+/** Scroll speed of the timeline: output pixels per second of audio (6 px per bar at 40 bars/s). */
+export const TIMELINE_PX_PER_SECOND = 240;
+/** Share of the moving section over which old bars fade out (left) and new bars fade in (right). */
+export const TIMELINE_FADE_LEFT = 0.12;
+export const TIMELINE_FADE_RIGHT = 0.015;
+/** The old default width (one third), migrated to the timeline's default. */
+const LEGACY_DEFAULT_WIDTH = 1 / 3;
 
 export const LIMITS = {
   zoom: [1, 4],
   offset: [-1, 1],
   vignette: [0, 1],
-  widthFraction: [0.1, 1],
+  widthFraction: [0.3, 0.96],
   positionFromBottom: [0.05, 0.95],
   thickness: [1, 16],
   height: [0.01, 0.15],
+  trademarkOpacity: [0, 1],
 } as const;
 
 const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
@@ -88,6 +105,21 @@ export interface WaveformGeometry {
   readonly amplitude: number;
 }
 
+/** Where the scrolling timeline sits and how fast it moves. */
+export function timelineLayout(style: WaveformStyle, w = CANVAS_WIDTH): TimelineLayout {
+  const g = waveformGeometry(style, w);
+  return { x0: g.x0, x1: g.x1, pxPerSecond: TIMELINE_PX_PER_SECOND, fadeLeft: TIMELINE_FADE_LEFT, fadeRight: TIMELINE_FADE_RIGHT };
+}
+
+/** Normalises line endings, removes control characters (except line breaks) and caps the length. */
+export function sanitizeOverlayText(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  return input
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0009\u000B-\u001F\u007F]/g, '')
+    .slice(0, MAX_OVERLAY_TEXT_CHARS);
+}
+
 export function waveformGeometry(style: WaveformStyle, w = CANVAS_WIDTH, h = CANVAS_HEIGHT): WaveformGeometry {
   const width = w * style.widthFraction;
   const x0 = (w - width) / 2;
@@ -113,11 +145,13 @@ export function parseScene(input: unknown): SceneSettings {
       offsetY: num(f.offsetY, 0, LIMITS.offset),
     },
     waveform: {
-      widthFraction: num(w.widthFraction, d.waveform.widthFraction, LIMITS.widthFraction),
+      widthFraction: Math.abs(Number(w.widthFraction) - LEGACY_DEFAULT_WIDTH) < 1e-6 ? d.waveform.widthFraction : num(w.widthFraction, d.waveform.widthFraction, LIMITS.widthFraction),
       positionFromBottom: num(w.positionFromBottom, d.waveform.positionFromBottom, LIMITS.positionFromBottom),
       color: typeof w.color === 'string' && COLOR_PATTERN.test(w.color) ? w.color : d.waveform.color,
       thickness: num(w.thickness, d.waveform.thickness, LIMITS.thickness),
       height: num(w.height, d.waveform.height, LIMITS.height),
     },
+    text: sanitizeOverlayText(s.text),
+    trademarkOpacity: num(s.trademarkOpacity, d.trademarkOpacity, LIMITS.trademarkOpacity),
   };
 }

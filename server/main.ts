@@ -1,14 +1,12 @@
-// Local HTTP server: JSON API for import / processing / artwork / export and,
+// Local HTTP server: JSON API for import / artwork / export and,
 // in production mode, the built web UI from dist/. Binds to 127.0.0.1 only.
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http';
 import { createReadStream, existsSync, statSync, type ReadStream } from 'node:fs';
 import { join, resolve, extname, sep } from 'node:path';
 import { pipeline } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { ProjectStore, UserError, type ProjectMeta } from './project-store.ts';
+import { ProjectStore, UserError, type ImageKind, type ProjectMeta, type StoredImage } from './project-store.ts';
 import { ExportManager } from './video/export.ts';
-import { parseSegments } from '../src/shared/segments.ts';
-import { parseSpeakers } from '../src/shared/speakers.ts';
 import { parseScene } from '../src/shared/scene.ts';
 
 export const MAX_AUDIO_BYTES = Number(process.env.CV_MAX_AUDIO_BYTES ?? 500 * 1024 * 1024);
@@ -142,9 +140,13 @@ function publicMeta(meta: ProjectMeta): Record<string, unknown> {
     duration: meta.duration,
     sampleRate: meta.sampleRate,
     channels: meta.channels,
-    artwork: meta.artwork ? { version: meta.artwork.version, width: meta.artwork.width, height: meta.artwork.height } : null,
-    renderVersion: meta.renderVersion,
+    artwork: publicImage(meta.artwork),
+    trademark: publicImage(meta.trademark ?? null),
   };
+}
+
+function publicImage(image: StoredImage | null): Record<string, number> | null {
+  return image ? { version: image.version, width: image.width, height: image.height } : null;
 }
 
 export function createApp(options: AppOptions): Server {
@@ -172,45 +174,16 @@ export function createApp(options: AppOptions): Server {
       res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-cache' });
       res.end(Buffer.from(peaks));
     }),
-    route('POST', '/api/projects/:id/render', async (req, res, p) => {
-      const meta = await store.meta(p.id);
-      const body = await readJson(req);
-      let speakers;
-      let segments;
-      try {
-        speakers = parseSpeakers(body.speakers);
-        segments = parseSegments(body.segments, meta.duration);
-      } catch (err) {
-        throw new UserError(err instanceof Error ? err.message : 'Invalid speakers or segments');
-      }
-      sendJson(res, 200, await store.render(p.id, speakers, segments));
-    }),
-    route('GET', '/api/projects/:id/processed/:version', async (req, res, p) => {
-      sendFile(req, res, store.renderFiles(p.id, Number(p.version)).wav);
-    }),
-    route('GET', '/api/projects/:id/visual/:version', async (req, res, p) => {
-      sendFile(req, res, store.renderFiles(p.id, Number(p.version)).visual);
-    }),
-    route('PUT', '/api/projects/:id/artwork', async (req, res, p) => {
+    route('GET', '/api/projects/:id/visual-original', async (req, res, p) => {
       await store.meta(p.id);
-      const body = await readBody(req, MAX_IMAGE_BYTES);
-      sendJson(res, 200, publicMeta(await store.setArtwork(p.id, body)));
+      sendFile(req, res, store.originalVisualFile(p.id));
     }),
-    route('DELETE', '/api/projects/:id/artwork', async (_req, res, p) => {
-      sendJson(res, 200, publicMeta(await store.clearArtwork(p.id)));
-    }),
-    route('GET', '/api/projects/:id/artwork', async (req, res, p) => {
-      const meta = await store.meta(p.id);
-      if (!meta.artwork) throw new UserError('No artwork', 404);
-      sendFile(req, res, join(store.dir(p.id), meta.artwork.file));
-    }),
+    ...(['artwork', 'trademark'] as const).flatMap((kind) => imageRoutes(kind)),
     route('POST', '/api/projects/:id/export', async (req, res, p) => {
       const meta = await store.meta(p.id);
       const body = await readJson(req);
-      if (Number(body.renderVersion) !== meta.renderVersion) {
-        throw new UserError('Your latest edits are still being processed. Wait for “Processed audio up to date”, then export again.', 409);
-      }
-      const files = store.renderFiles(p.id, meta.renderVersion);
+      // The MP4 always carries the imported audio, unchanged, and the waveform built from it.
+      const files = store.originalFiles(p.id);
       const jobBase = meta.filename.replace(/\.mp3$/i, '') || 'conversation';
       const outFile = join(store.dir(p.id), 'exports', `${jobBase}-${Date.now()}.mp4`);
       try {
@@ -219,6 +192,7 @@ export function createApp(options: AppOptions): Server {
           audioFile: files.wav,
           visualFile: files.visual,
           artworkFile: meta.artwork ? join(store.dir(p.id), meta.artwork.file) : null,
+          trademarkFile: meta.trademark ? join(store.dir(p.id), meta.trademark.file) : null,
           scene: parseScene(body.scene),
           duration: meta.duration,
           outFile,
@@ -246,6 +220,24 @@ export function createApp(options: AppOptions): Server {
       sendFile(req, res, file, { 'content-disposition': `attachment; filename="${job.downloadName}"` });
     }),
   ];
+
+  function imageRoutes(kind: ImageKind): Route[] {
+    return [
+      route('PUT', `/api/projects/:id/${kind}`, async (req, res, p) => {
+        await store.meta(p.id);
+        const body = await readBody(req, MAX_IMAGE_BYTES);
+        sendJson(res, 200, publicMeta(await store.setImage(p.id, kind, body)));
+      }),
+      route('DELETE', `/api/projects/:id/${kind}`, async (_req, res, p) => {
+        sendJson(res, 200, publicMeta(await store.clearImage(p.id, kind)));
+      }),
+      route('GET', `/api/projects/:id/${kind}`, async (req, res, p) => {
+        const image = (await store.meta(p.id))[kind];
+        if (!image) throw new UserError(`No ${kind}`, 404);
+        sendFile(req, res, join(store.dir(p.id), image.file));
+      }),
+    ];
+  }
 
   return createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {

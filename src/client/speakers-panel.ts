@@ -1,41 +1,36 @@
-// Host + guests with their voice settings.
-import { HOST_ID, VOICE_PRESETS, newGuest, type GuestSpeaker, type HostSpeaker, type Speaker, type VoicePreset } from '../shared/speakers.ts';
+// Host + guests: names and colours used to label turns on the timeline.
+import { HOST_ID, newGuest, type Speaker } from '../shared/speakers.ts';
 import { unassignSpeaker } from '../shared/segments.ts';
 import { h } from './dom.ts';
 import { speakerColor, type AppState, type Store } from './state.ts';
-import type { Player } from './player.ts';
-
-const PRESET_LABELS: Record<VoicePreset, string> = { man: 'Man', woman: 'Woman', child: 'Child' };
 
 export class SpeakersPanel {
   private key = '';
   private readonly root: HTMLElement;
   private readonly store: Store;
-  private readonly player: Player;
   private readonly newId: () => string;
 
-  constructor(root: HTMLElement, store: Store, player: Player, newId: () => string) {
+  constructor(root: HTMLElement, store: Store, newId: () => string) {
     this.root = root;
     this.store = store;
-    this.player = player;
     this.newId = newId;
     store.subscribe((s) => this.render(s));
     this.render(store.state);
   }
 
-  private update(id: string, patch: Partial<HostSpeaker> | Partial<GuestSpeaker>): void {
-    this.store.update((s) => ({ speakers: s.speakers.map((sp) => (sp.id === id ? ({ ...sp, ...patch } as Speaker) : sp)) }));
+  private rename(id: string, name: string): void {
+    this.store.update((s) => ({ speakers: s.speakers.map((sp) => (sp.id === id ? { ...sp, name } : sp)) }));
   }
 
   private render(state: AppState): void {
-    const firstTurns = state.speakers.map((sp) => state.segments.find((s) => s.speakerId === sp.id)?.start ?? null);
-    const key = JSON.stringify([state.speakers, state.render.analysis, firstTurns]);
+    const counts = state.speakers.map((sp) => state.segments.filter((s) => s.speakerId === sp.id).length);
+    const key = JSON.stringify([state.speakers, counts]);
     if (key === this.key) return;
     this.key = key;
-    const guests = state.speakers.filter((s): s is GuestSpeaker => s.role === 'guest');
+    const guests = state.speakers.filter((s) => s.role === 'guest');
     this.root.replaceChildren(
       h('h2', {}, 'Speakers'),
-      ...state.speakers.map((sp, i) => this.card(state, sp, firstTurns[i])),
+      ...state.speakers.map((sp, i) => this.card(state, sp, counts[i])),
       h(
         'button',
         {
@@ -47,93 +42,24 @@ export class SpeakersPanel {
     );
   }
 
-  private card(state: AppState, sp: Speaker, firstTurn: number | null): HTMLElement {
-    const analysis = state.render.analysis.find((a) => a.speakerId === sp.id);
-    const preview = h(
-      'button',
-      {
-        class: 'button small',
-        disabled: firstTurn === null,
-        title: firstTurn === null ? 'Assign a turn to this speaker first' : 'Play this speaker’s first turn (processed)',
-        onclick: () => {
-          if (firstTurn === null) return;
-          this.store.update({ listen: 'processed' });
-          void this.player.setSource('processed').then(() => {
-            this.player.seek(firstTurn);
-            return this.player.play();
-          });
-        },
-      },
-      '▶ Hear',
-    );
-    const header = h(
-      'div',
-      { class: 'card-head' },
-      h('span', { class: 'swatch', style: `background:${speakerColor(state.speakers, sp.id)}` }),
-      h('input', {
-        class: 'name',
-        value: sp.name,
-        'aria-label': 'Speaker name',
-        maxlength: 80,
-        onchange: (e: Event) => this.update(sp.id, { name: (e.target as HTMLInputElement).value.trim() || sp.name }),
-      }),
-      h('span', { class: 'role' }, sp.role === 'host' ? 'Host' : 'Guest'),
-      preview,
-    );
-    const bypass = checkbox('Bypass (original voice)', sp.bypass, (v) => this.update(sp.id, { bypass: v }));
-    if (sp.role === 'host') {
-      return h(
-        'div',
-        { class: `card ${sp.bypass ? 'bypassed' : ''}`, 'data-speaker': sp.id },
-        header,
-        checkbox('Broadcast preset (EQ · compression · de-ess)', sp.broadcast, (v) => this.update(sp.id, { broadcast: v })),
-        bypass,
-      );
-    }
-    const intensityLabel = h('span', { class: 'value' }, `${Math.round(sp.intensity * 100)}%`);
-    const shift = analysis?.shift;
-    const info = analysis
-      ? h(
-          'p',
-          { class: 'hint' },
-          analysis.detectedF0 ? `Detected pitch ≈ ${Math.round(analysis.detectedF0)} Hz. ` : 'No pitch detected yet. ',
-          shift && analysis.processed
-            ? `Change: ${shift.pitchSemitones >= 0 ? '+' : ''}${shift.pitchSemitones.toFixed(1)} semitones, formants ×${shift.formantRatio.toFixed(2)}`
-            : 'Unprocessed.',
-        )
-      : null;
+  private card(state: AppState, sp: Speaker, turns: number): HTMLElement {
     return h(
       'div',
-      { class: `card ${sp.bypass ? 'bypassed' : ''}`, 'data-speaker': sp.id },
-      header,
+      { class: 'card', 'data-speaker': sp.id },
       h(
         'div',
-        { class: 'row' },
-        h('label', {}, 'Voice'),
-        h(
-          'select',
-          { 'aria-label': 'Voice preset', onchange: (e: Event) => this.update(sp.id, { preset: (e.target as HTMLSelectElement).value as VoicePreset }) },
-          ...VOICE_PRESETS.map((p) => h('option', { value: p, selected: p === sp.preset }, PRESET_LABELS[p])),
-        ),
-      ),
-      h(
-        'div',
-        { class: 'row' },
-        h('label', {}, 'Intensity'),
+        { class: 'card-head' },
+        h('span', { class: 'swatch', style: `background:${speakerColor(state.speakers, sp.id)}` }),
         h('input', {
-          type: 'range',
-          min: 0,
-          max: 100,
-          step: 5,
-          value: Math.round(sp.intensity * 100),
-          'aria-label': 'Intensity',
-          oninput: (e: Event) => (intensityLabel.textContent = `${(e.target as HTMLInputElement).value}%`),
-          onchange: (e: Event) => this.update(sp.id, { intensity: Number((e.target as HTMLInputElement).value) / 100 }),
+          class: 'name',
+          value: sp.name,
+          'aria-label': 'Speaker name',
+          maxlength: 80,
+          onchange: (e: Event) => this.rename(sp.id, (e.target as HTMLInputElement).value.trim() || sp.name),
         }),
-        intensityLabel,
+        h('span', { class: 'role' }, sp.role === 'host' ? 'Host' : 'Guest'),
       ),
-      bypass,
-      info,
+      h('p', { class: 'hint', 'data-status': sp.id }, turns === 0 ? 'No turns assigned' : `${turns} turn${turns === 1 ? '' : 's'} assigned`),
       sp.id === HOST_ID
         ? null
         : h(

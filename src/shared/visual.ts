@@ -1,45 +1,46 @@
-// Compact, deterministic analysis of the processed audio that drives the
-// waveform. The server computes it once per processed render and stores it as
-// visual.bin; the browser preview and the MP4 export read the same bytes, so
-// the animation at time t is identical in both.
+// Compact, deterministic waveform data for one audio track. It is built once
+// per track (the original at import, the processed audio at every render):
 //
-// The line is a smooth sum of a few sine components. Overall height follows
-// the gated speech loudness; the mix of components follows the energy in six
-// frequency bands, so different voices and sounds give different shapes.
-// Phases advance with time, so motion is continuous from frame to frame.
+//   - pcm: the audio itself, mixed to mono and decimated to SCOPE_RATE Int16,
+//   - env: a gated loudness envelope at ENV_RATE that is exactly 0 in silence,
+//   - reference: a robust peak level used to scale the PCM to [-1, 1].
+//
+// The browser preview and the MP4 export call the same timelineBars() with
+// the same bytes, so the line at time t is identical in both. The picture is
+// a scrolling timeline of real peak levels ending at t (like a recording
+// app); nothing is driven by a clock, a random source or a loop.
 
-export const ENV_RATE = 200; // analysis frames per second
-export const BAND_CENTERS_HZ = [150, 300, 600, 1200, 2400, 4800] as const;
-const BAND_Q = 1.2;
+export const ENV_RATE = 200; // envelope frames per second
+export const SCOPE_RATE = 8000; // stored PCM sample rate
 const ENV_WINDOW_SECONDS = 0.02;
 const GATE_DB = -50; // below this the line is perfectly flat
-const FULL_SCALE_DB = -14; // speech at this level gives full swing
+const FULL_SCALE_DB = -14; // speech at this level reads as fully "on"
 const ATTACK_SECONDS = 0.012;
 const RELEASE_SECONDS = 0.14;
-const BAND_SMOOTH_SECONDS = 0.06;
 const FLAT_THRESHOLD = 0.01;
-/** Cycles of each component across the line, and its drift speed (rad/s). */
-const COMPONENT_CYCLES = [1.5, 2.5, 3.5, 5, 6.5, 8] as const;
-const COMPONENT_SPEED = [2.1, -3.3, 4.7, -6.1, 7.9, -9.7] as const;
-const MAGIC = 0x32565643; // "CVV2"
+/** Envelope level at which the gate is fully open; below it the line fades toward flat. */
+const GATE_OPEN_LEVEL = 0.12;
+const REFERENCE_PERCENTILE = 0.995;
+const MIN_REFERENCE = 0.003;
+/** Values above this are softly compressed so peaks never exceed the swing height. */
+const SOFT_KNEE = 0.75;
+const MAGIC = 0x33565643; // "CVV3"
 
 export interface VisualData {
   readonly duration: number;
   /** 0..1, gated and smoothed loudness at ENV_RATE. */
   readonly env: Float32Array;
-  /** Relative band weights (sum 1) at ENV_RATE, BAND_CENTERS_HZ.length per frame. */
-  readonly bands: Float32Array;
+  /** Mono PCM at SCOPE_RATE. */
+  readonly pcm: Int16Array;
+  /** Robust peak of the speech samples (linear, 0..1). */
+  readonly reference: number;
 }
-
-const BAND_COUNT = BAND_CENTERS_HZ.length;
 
 export function buildVisualData(mono: Float32Array, sampleRate: number): VisualData {
   const frames = Math.ceil((mono.length / sampleRate) * ENV_RATE);
-  return {
-    duration: mono.length / sampleRate,
-    env: buildEnvelope(mono, sampleRate, frames),
-    bands: buildBands(mono, sampleRate, frames),
-  };
+  const env = buildEnvelope(mono, sampleRate, frames);
+  const pcm = decimate(mono, sampleRate);
+  return { duration: mono.length / sampleRate, env, pcm, reference: robustPeak(pcm, env) };
 }
 
 function frameRms(x: Float32Array, sampleRate: number, k: number): number {
@@ -73,55 +74,48 @@ function buildEnvelope(x: Float32Array, sampleRate: number, frames: number): Flo
   return smoothAsymmetric(raw, ATTACK_SECONDS, RELEASE_SECONDS).map((v) => (v < FLAT_THRESHOLD ? 0 : v));
 }
 
-/** RBJ band-pass biquad (constant 0 dB peak gain). */
-function bandPass(x: Float32Array, sampleRate: number, freq: number): Float32Array {
-  const w0 = (2 * Math.PI * Math.min(freq, sampleRate * 0.45)) / sampleRate;
-  const alpha = Math.sin(w0) / (2 * BAND_Q);
-  const a0 = 1 + alpha;
-  const b0 = alpha / a0;
-  const b2 = -alpha / a0;
-  const a1 = (-2 * Math.cos(w0)) / a0;
-  const a2 = (1 - alpha) / a0;
-  const y = new Float32Array(x.length);
-  let x1 = 0;
-  let x2 = 0;
-  let y1 = 0;
-  let y2 = 0;
-  for (let i = 0; i < x.length; i++) {
-    const v = b0 * x[i] + b2 * x2 - a1 * y1 - a2 * y2;
-    x2 = x1;
-    x1 = x[i];
-    y2 = y1;
-    y1 = v;
-    y[i] = v;
-  }
-  return y;
-}
-
-function buildBands(x: Float32Array, sampleRate: number, frames: number): Float32Array {
-  const perBand = BAND_CENTERS_HZ.map((f) => {
-    const filtered = bandPass(x, sampleRate, f);
-    const raw = new Float32Array(frames);
-    for (let k = 0; k < frames; k++) raw[k] = frameRms(filtered, sampleRate, k);
-    return smoothAsymmetric(raw, BAND_SMOOTH_SECONDS, BAND_SMOOTH_SECONDS);
-  });
-  const out = new Float32Array(frames * BAND_COUNT);
-  for (let k = 0; k < frames; k++) {
-    let total = 0;
-    for (let b = 0; b < BAND_COUNT; b++) total += perBand[b][k];
-    for (let b = 0; b < BAND_COUNT; b++) out[k * BAND_COUNT + b] = total > 1e-9 ? perBand[b][k] / total : 1 / BAND_COUNT;
+/** Box-filter decimation to SCOPE_RATE (the average of each output period acts as the low-pass). */
+function decimate(x: Float32Array, sampleRate: number): Int16Array {
+  const ratio = sampleRate / SCOPE_RATE;
+  const out = new Int16Array(Math.floor(x.length / ratio));
+  for (let k = 0; k < out.length; k++) {
+    const a = Math.floor(k * ratio);
+    const b = Math.min(x.length, Math.max(a + 1, Math.floor((k + 1) * ratio)));
+    let sum = 0;
+    for (let i = a; i < b; i++) sum += x[i];
+    out[k] = Math.max(-32767, Math.min(32767, Math.round((sum / (b - a)) * 32767)));
   }
   return out;
 }
 
-function interpolate(data: Float32Array, position: number, stride = 1, offset = 0): number {
-  const frames = data.length / stride;
+/** 99.5th percentile of |sample| where the envelope is open; falls back to MIN_REFERENCE. */
+function robustPeak(pcm: Int16Array, env: Float32Array): number {
+  const histogram = new Uint32Array(32768);
+  let count = 0;
+  for (let k = 0; k < pcm.length; k++) {
+    const e = env[Math.min(env.length - 1, Math.floor((k / SCOPE_RATE) * ENV_RATE))] ?? 0;
+    if (e <= 0) continue;
+    histogram[Math.abs(pcm[k])]++;
+    count++;
+  }
+  if (count === 0) return MIN_REFERENCE;
+  const target = count * REFERENCE_PERCENTILE;
+  let seen = 0;
+  for (let v = 0; v < histogram.length; v++) {
+    seen += histogram[v];
+    if (seen >= target) return Math.max(MIN_REFERENCE, v / 32767);
+  }
+  return 1;
+}
+
+function interpolate(data: Float32Array, position: number): number {
+  const frames = data.length;
   if (frames === 0) return 0;
   const p = Math.max(0, Math.min(frames - 1, position));
   const i = Math.floor(p);
   const j = Math.min(frames - 1, i + 1);
   const frac = p - i;
-  return data[i * stride + offset] * (1 - frac) + data[j * stride + offset] * frac;
+  return data[i] * (1 - frac) + data[j] * frac;
 }
 
 export function envelopeAt(visual: VisualData, t: number): number {
@@ -129,42 +123,112 @@ export function envelopeAt(visual: VisualData, t: number): number {
   return interpolate(visual.env, t * ENV_RATE);
 }
 
+function softClip(x: number): number {
+  if (x <= SOFT_KNEE) return x;
+  const room = 1 - SOFT_KNEE;
+  return SOFT_KNEE + room * Math.tanh((x - SOFT_KNEE) / room);
+}
+
+/** The track's reference peak is drawn at this share of the full swing, leaving headroom for louder peaks. */
+const REFERENCE_HEIGHT = 0.8;
+/** Bars per second of audio on the scrolling timeline (one bar = one fixed time slice). */
+export const PEAK_RATE = 40;
+const peakCache = new WeakMap<VisualData, Float32Array>();
+
 /**
- * Waveform shape at time t as `points` values in [-1, 1]. Its peak equals the
- * loudness level and both ends taper to the centre line. During pauses every
- * value is exactly 0, so the line is flat.
+ * One value per 1/PEAK_RATE s slice of the track, in [0, 1]: the loudest
+ * sample in the slice relative to the track's reference level, softly
+ * limited, and gated by the loudness envelope so silence is exactly 0.
+ * Computed once per track and cached; the same bytes always give the same
+ * values in the preview and the export.
  */
-export function sampleWaveform(visual: VisualData, t: number, points: number): Float32Array {
-  const out = new Float32Array(points);
-  const level = envelopeAt(visual, t);
-  if (level <= 0 || points < 2) return out;
-  const weights = BAND_CENTERS_HZ.map((_f, b) => interpolate(visual.bands, t * ENV_RATE, BAND_COUNT, b));
-  let peak = 1e-9;
-  for (let i = 0; i < points; i++) {
-    const x = i / (points - 1);
-    let y = 0;
-    for (let b = 0; b < BAND_COUNT; b++) {
-      y += weights[b] * Math.sin(2 * Math.PI * COMPONENT_CYCLES[b] * x + COMPONENT_SPEED[b] * t + b * 1.7);
-    }
-    out[i] = y * (0.5 - 0.5 * Math.cos(2 * Math.PI * x));
-    peak = Math.max(peak, Math.abs(out[i]));
+export function peakEnvelope(visual: VisualData): Float32Array {
+  const cached = peakCache.get(visual);
+  if (cached) return cached;
+  const { pcm } = visual;
+  const perBin = SCOPE_RATE / PEAK_RATE;
+  const bins = Math.ceil(pcm.length / perBin);
+  const out = new Float32Array(bins);
+  const scale = REFERENCE_HEIGHT / (visual.reference * 32767);
+  for (let k = 0; k < bins; k++) {
+    const gate = Math.min(1, envelopeAt(visual, (k + 0.5) / PEAK_RATE) / GATE_OPEN_LEVEL);
+    if (gate <= 0) continue;
+    let peak = 0;
+    const end = Math.min(pcm.length, (k + 1) * perBin);
+    for (let i = k * perBin; i < end; i++) peak = Math.max(peak, Math.abs(pcm[i]));
+    out[k] = softClip(peak * scale) * gate;
   }
-  for (let i = 0; i < points; i++) out[i] = (out[i] / peak) * level;
+  peakCache.set(visual, out);
   return out;
 }
 
-const HEADER_BYTES = 24;
+export interface TimelineLayout {
+  /** Left and right end of the moving section; outside it the line is a straight baseline. */
+  readonly x0: number;
+  readonly x1: number;
+  readonly pxPerSecond: number;
+  /** Fraction of the moving section over which bars fade into the baseline at each end. */
+  readonly fadeLeft: number;
+  readonly fadeRight: number;
+}
+
+export interface TimelineBar {
+  /** Centre of the bar in output pixels. */
+  readonly x: number;
+  /** Half-height of the mirrored bar in [0, 1]. */
+  readonly value: number;
+}
+
+function smoothstep(u: number): number {
+  const v = Math.max(0, Math.min(1, u));
+  return v * v * (3 - 2 * v);
+}
+
+function fadeWeight(x: number, layout: TimelineLayout): number {
+  const width = layout.x1 - layout.x0;
+  const u = (x - layout.x0) / width;
+  const left = layout.fadeLeft > 0 ? smoothstep(u / layout.fadeLeft) : 1;
+  const right = layout.fadeRight > 0 ? smoothstep((1 - u) / layout.fadeRight) : 1;
+  return Math.min(left, right);
+}
+
+/**
+ * The recording-app timeline at playback time t: the newest audio is at the
+ * right end (x1), older audio further left, moving right to left as t grows.
+ * Each bar is one fixed time slice, so bars slide smoothly instead of
+ * changing shape. Nothing is shown for times before 0 or after the end, and
+ * t is clamped to the track, so the picture stops when playback ends.
+ */
+export function timelineBars(visual: VisualData | null, t: number, layout: TimelineLayout): TimelineBar[] {
+  if (!visual) return [];
+  const peaks = peakEnvelope(visual);
+  const now = Math.max(0, Math.min(visual.duration, Number.isFinite(t) ? t : 0));
+  const span = (layout.x1 - layout.x0) / layout.pxPerSecond;
+  const newest = Math.min(peaks.length - 1, Math.floor(now * PEAK_RATE - 0.5));
+  const oldest = Math.max(0, Math.ceil((now - span) * PEAK_RATE - 0.5));
+  const bars: TimelineBar[] = [];
+  for (let k = oldest; k <= newest; k++) {
+    const x = layout.x1 - (now - (k + 0.5) / PEAK_RATE) * layout.pxPerSecond;
+    if (x < layout.x0 || x > layout.x1) continue;
+    const weight = fadeWeight(x, layout);
+    bars.push({ x, value: weight > 0 ? peaks[k] * weight : 0 });
+  }
+  return bars;
+}
+
+const HEADER_BYTES = 28;
 
 export function serializeVisual(v: VisualData): Uint8Array {
-  const bytes = new Uint8Array(HEADER_BYTES + (v.env.length + v.bands.length) * 4);
+  const bytes = new Uint8Array(HEADER_BYTES + v.env.length * 4 + v.pcm.length * 2);
   const view = new DataView(bytes.buffer);
   view.setUint32(0, MAGIC, true);
   view.setFloat64(4, v.duration, true);
   view.setUint32(12, v.env.length, true);
-  view.setUint32(16, v.bands.length, true);
-  view.setUint32(20, BAND_COUNT, true);
+  view.setUint32(16, v.pcm.length, true);
+  view.setUint32(20, SCOPE_RATE, true);
+  view.setFloat32(24, v.reference, true);
   new Float32Array(bytes.buffer, HEADER_BYTES, v.env.length).set(v.env);
-  new Float32Array(bytes.buffer, HEADER_BYTES + v.env.length * 4, v.bands.length).set(v.bands);
+  new Int16Array(bytes.buffer, HEADER_BYTES + v.env.length * 4, v.pcm.length).set(v.pcm);
   return bytes;
 }
 
@@ -174,12 +238,15 @@ export function deserializeVisual(input: ArrayBuffer | Uint8Array): VisualData {
   const view = new DataView(copy.buffer);
   if (copy.byteLength < HEADER_BYTES || view.getUint32(0, true) !== MAGIC) throw new Error('Invalid visual data');
   const envLength = view.getUint32(12, true);
-  const bandsLength = view.getUint32(16, true);
-  if (view.getUint32(20, true) !== BAND_COUNT || bandsLength !== envLength * BAND_COUNT) throw new Error('Incompatible visual data');
-  if (copy.byteLength !== HEADER_BYTES + (envLength + bandsLength) * 4) throw new Error('Truncated visual data');
+  const pcmLength = view.getUint32(16, true);
+  if (view.getUint32(20, true) !== SCOPE_RATE) throw new Error('Incompatible visual data');
+  if (copy.byteLength !== HEADER_BYTES + envLength * 4 + pcmLength * 2) throw new Error('Truncated visual data');
+  const reference = view.getFloat32(24, true);
+  if (!(reference > 0)) throw new Error('Invalid visual data');
   return {
     duration: view.getFloat64(4, true),
     env: new Float32Array(copy.buffer, HEADER_BYTES, envLength),
-    bands: new Float32Array(copy.buffer, HEADER_BYTES + envLength * 4, bandsLength),
+    pcm: new Int16Array(copy.buffer, HEADER_BYTES + envLength * 4, pcmLength),
+    reference,
   };
 }

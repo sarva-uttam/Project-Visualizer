@@ -9,6 +9,7 @@ import { CANVAS_HEIGHT, CANVAS_WIDTH, FPS, type SceneSettings } from '../../src/
 import { composeFrame, drawBase, type DrawContext } from '../../src/shared/draw.ts';
 import { deserializeVisual } from '../../src/shared/visual.ts';
 import { FFMPEG_PATH } from '../ffmpeg.ts';
+import { registerOverlayFont } from '../fonts.ts';
 
 export type ExportStatus = 'running' | 'encoding' | 'done' | 'failed' | 'cancelled';
 
@@ -27,6 +28,7 @@ export interface ExportRequest {
   readonly audioFile: string;
   readonly visualFile: string;
   readonly artworkFile: string | null;
+  readonly trademarkFile?: string | null;
   readonly scene: SceneSettings;
   readonly duration: number;
   readonly outFile: string;
@@ -133,8 +135,10 @@ export class ExportManager {
     const { request } = job;
     const visual = deserializeVisual(await readFile(request.visualFile));
     const artwork: Image | null = request.artworkFile ? await loadImage(await readFile(request.artworkFile)) : null;
+    const trademark: Image | null = request.trademarkFile ? await loadImage(await readFile(request.trademarkFile)) : null;
+    registerOverlayFont();
     const base = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
-    drawBase(base.getContext('2d') as unknown as DrawContext<Image>, request.scene, artwork);
+    drawBase(base.getContext('2d') as unknown as DrawContext<Image>, request.scene, artwork, trademark);
     const frame = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
     const frameCtx = frame.getContext('2d');
     const ctx = frameCtx as unknown as DrawContext<unknown>;

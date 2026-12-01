@@ -80,7 +80,7 @@ export class SegmentsPanel {
     this.root.replaceChildren(
       h('h2', {}, `Turns (${state.segments.length})`),
       state.segments.length === 0
-        ? h('p', { class: 'hint' }, 'Drag across the timeline to mark a turn, or press M at the start and again at the end while playing. Unmarked audio keeps its original voice.')
+        ? h('p', { class: 'hint' }, 'Drag across the timeline to mark a turn, or press M at the start and again at the end while playing.')
         : h('div', { class: 'turn-list' }, ...rows),
     );
   }
@@ -154,7 +154,7 @@ export class SegmentsPanel {
         },
         ...speakerOptions(state, seg.speakerId),
       ),
-      checkbox('Overlap: keep original', seg.overlap, (v) => this.store.update((s) => ({ segments: setOverlap(s.segments, id, v) }))),
+      checkbox('Overlap (people talking at once)', seg.overlap, (v) => this.store.update((s) => ({ segments: setOverlap(s.segments, id, v) }))),
       h('span', { class: 'hint' }, formatTime(seg.end - seg.start)),
     );
   }

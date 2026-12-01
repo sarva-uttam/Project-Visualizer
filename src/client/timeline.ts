@@ -181,7 +181,7 @@ export class Timeline {
       ctx.strokeRect(x0 + 0.5, 18.5, x1 - x0 - 1, hgt - 19);
       ctx.fillStyle = '#E8EAED';
       ctx.font = '11px system-ui, sans-serif';
-      const label = s.overlap ? `Overlap · original` : speakerName(state.speakers, s.speakerId);
+      const label = s.overlap ? `Overlap` : speakerName(state.speakers, s.speakerId);
       if (x1 - x0 > 30) ctx.fillText(label, x0 + 4, 32, x1 - x0 - 8);
     }
 
