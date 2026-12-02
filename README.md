@@ -1,16 +1,59 @@
-# Project Visualizer
+<h1 align="center">Project Visualizer</h1>
 
-Turn a spoken MP3 into a portrait video for interviews, podcasts, and current-affairs clips. The waveform scrolls in sync with the recording. Add a title, background artwork, and a trademark, then export a 1080 × 1920 MP4 with the original audio.
-
-![The Project Visualizer editor: speaker cards and turn list on the left, the 9:16 portrait preview in the centre with a Chrome Green background, a two-line title, the scrolling waveform and a small trademark, scene controls on the right, and the colour-coded speaker timeline along the bottom](docs/media/editor.png)
+<p align="center"><strong>Give your audio a screen.</strong></p>
 
 <p align="center">
-  <img src="docs/media/portrait-frame.png" width="300" alt="A frame from an exported 1080 × 1920 MP4: a two-line title at the top left, a white scrolling waveform one third up from the bottom, a dark-green vignette rising from the bottom edge of the Chrome Green background, and a semi-transparent demo trademark at the bottom right">
+  Turn a podcast excerpt, interview, or voice note into a branded vertical video.<br>
+  Drop in an MP3, make it yours, and export a 1080 × 1920 MP4.
 </p>
 
-<sub>Both images come from the app itself, using the synthetic test conversation in `fixtures/` and a made-up demo logo.</sub>
+<h3 align="center"><a href="https://sarva-uttam.github.io/Project-Visualizer/">▶ Open Project Visualizer</a></h3>
 
-Everything runs on your own computer. There is no account, no API key and no hosted service.
+<p align="center"><sub>Runs in your browser · No account required · Your files stay on your device</sub></p>
+
+![Project Visualizer editor showing the portrait preview, speaker turns, and scene controls](docs/media/editor.png)
+
+## Made for recordings worth sharing
+
+A good answer from an interview, a sharp moment in a podcast, or an update recorded on your phone can stand on its own. Project Visualizer gives that recording a vertical frame, a waveform that follows the speech, and room for your branding. The finished MP4 is ready to bring into your publishing workflow.
+
+| If you make… | Try it for… |
+| --- | --- |
+| **Podcasts** | A standout exchange you want listeners to hear before they open the full episode. |
+| **Interviews and reporting** | A quote or short exchange with a title and your publication’s logo. |
+| **Voice-led updates** | A spoken announcement, commentary clip, or voice note with a consistent visual identity. |
+
+## From MP3 to portrait video
+
+1. **Drop in an MP3.** Play it back and optionally mark when each speaker talks.
+2. **Set the look.** Choose Black, Chrome Green, or your own artwork. Add a title and a logo, then tune its opacity.
+3. **Preview and export.** Watch the waveform scroll with your recording, then download a **9:16 MP4 at 1080 × 1920, 30 fps** with the original audio.
+
+<table>
+<tr>
+<td width="38%" align="center"><img src="docs/media/portrait-frame.png" width="250" alt="Exported portrait frame with a white waveform, a title, a green vignette, and a small logo"></td>
+<td>
+
+### A waveform that follows the recording
+
+Peaks travel across the frame as people speak. Pauses leave flat stretches, and the preview follows playback when you seek or pause.
+
+### A frame you can make your own
+
+Use a plain background or frame your own artwork. Add a top-left title, a bottom-right trademark, and a bottom vignette. For a uniform green screen, set the vignette to zero.
+
+### Your recording stays on your device
+
+The web app processes your MP3 and artwork inside the browser. Browser MP4 export requires H.264 and AAC encoding support. The local FFmpeg build is available if your browser cannot export.
+
+</td>
+</tr>
+</table>
+
+<sub>Images captured from the app using a synthetic conversation and demo branding.</sub>
+
+<details>
+<summary><strong>Editor controls and scene options</strong></summary>
 
 ## Workflow
 
@@ -46,6 +89,8 @@ Everything runs on your own computer. There is no account, no API key and no hos
 - **Trademark with adjustable opacity.** Upload a JPG, PNG or WebP logo. It is drawn small at the bottom right, keeping its proportions and transparency. It starts at **85% opacity**; use **Trademark opacity** to change it, up to 100% for full strength.
 
 **Reset scene options** resets the background, vignette, framing, waveform and trademark opacity. It keeps your title and images.
+
+</details>
 
 ## Run it locally
 
