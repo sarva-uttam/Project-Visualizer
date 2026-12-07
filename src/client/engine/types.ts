@@ -1,16 +1,15 @@
-// The editor talks to one Engine. `npm start` uses the local Node/FFmpeg
-// server; the GitHub Pages build does everything inside the browser.
-import type { SceneSettings } from '../../shared/scene.ts';
-import type { VisualData } from '../../shared/visual.ts';
+// The editor talks to one Engine for decoding and MP4 export. `npm start` uses
+// the local Node/FFmpeg server; the GitHub Pages build stays in the browser.
+// Editing, the radio effect and the waves run in the page for both.
+import type { VideoDetails } from '../../shared/background-video.ts';
+import type { Pcm16 } from '../../shared/wav.ts';
 import type { ExportJob, ImageKind, ProjectInfo } from '../api.ts';
+import type { ExportContent } from './messages.ts';
 
 export interface EngineProject {
   readonly info: ProjectInfo;
-  /** The imported MP3, decoded; this is what plays and what the MP4 contains. */
-  readonly audioUrl: string;
-  readonly peaks: Uint8Array;
-  /** Waveform data of that same audio. */
-  readonly visual: VisualData;
+  /** The decoded recording. Edits refer to it by sample position. */
+  readonly source: Pcm16;
 }
 
 export interface ExportUpdate extends ExportJob {
@@ -31,7 +30,8 @@ export interface Engine {
   importAudio(file: File): Promise<EngineProject>;
   /** Stores the full-canvas artwork or the bottom-right trademark. */
   setImage(kind: ImageKind, file: File): Promise<{ readonly info: ProjectInfo; readonly url: string }>;
+  /** Stores a background video this browser can decode, in place of the artwork image. */
+  setVideo(file: File, details: VideoDetails): Promise<ProjectInfo>;
   clearImage(kind: ImageKind): Promise<ProjectInfo>;
-  /** Exports the imported audio with the current scene. */
-  startExport(scene: SceneSettings, onUpdate: (update: ExportUpdate) => void): Promise<ExportHandle>;
+  startExport(content: ExportContent, onUpdate: (update: ExportUpdate) => void): Promise<ExportHandle>;
 }

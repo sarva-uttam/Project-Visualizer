@@ -1,54 +1,43 @@
-// Minimal WAV (RIFF) encoding/decoding for 16-bit PCM and 32-bit float.
-// Channel data is kept planar: one Float32Array per channel.
+// 16-bit PCM audio, the one sample format used for editing, playback and
+// export, plus minimal WAV (RIFF) reading and writing.
+// Channel data is kept planar: one Int16Array per channel.
 
-export interface PcmAudio {
+export interface Pcm16 {
   readonly sampleRate: number;
-  readonly channels: readonly Float32Array[];
+  readonly channels: readonly Int16Array[];
 }
 
+export const INT16_SCALE = 32768;
 const HEADER_BYTES = 44;
 
-export function encodeWav16(audio: PcmAudio): Uint8Array {
-  const channelCount = audio.channels.length;
+export function toInt16(x: number): number {
+  return Math.max(-INT16_SCALE, Math.min(INT16_SCALE - 1, Math.round(x * INT16_SCALE)));
+}
+
+export function encodeWav(audio: Pcm16): Uint8Array {
+  const count = audio.channels.length;
   const frames = audio.channels[0]?.length ?? 0;
-  const dataBytes = frames * channelCount * 2;
+  const dataBytes = frames * count * 2;
   const buffer = new ArrayBuffer(HEADER_BYTES + dataBytes);
   const view = new DataView(buffer);
-  writeHeader(view, { channelCount, sampleRate: audio.sampleRate, bitsPerSample: 16, format: 1, dataBytes });
-  let offset = HEADER_BYTES;
-  for (let i = 0; i < frames; i++) {
-    for (let c = 0; c < channelCount; c++) {
-      const s = Math.max(-1, Math.min(1, audio.channels[c][i]));
-      view.setInt16(offset, Math.round(s * 32767), true);
-      offset += 2;
-    }
-  }
-  return new Uint8Array(buffer);
-}
-
-interface HeaderFields {
-  channelCount: number;
-  sampleRate: number;
-  bitsPerSample: number;
-  format: number;
-  dataBytes: number;
-}
-
-function writeHeader(view: DataView, h: HeaderFields): void {
-  const blockAlign = (h.channelCount * h.bitsPerSample) / 8;
   writeAscii(view, 0, 'RIFF');
-  view.setUint32(4, 36 + h.dataBytes, true);
+  view.setUint32(4, 36 + dataBytes, true);
   writeAscii(view, 8, 'WAVE');
   writeAscii(view, 12, 'fmt ');
   view.setUint32(16, 16, true);
-  view.setUint16(20, h.format, true);
-  view.setUint16(22, h.channelCount, true);
-  view.setUint32(24, h.sampleRate, true);
-  view.setUint32(28, h.sampleRate * blockAlign, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, h.bitsPerSample, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, count, true);
+  view.setUint32(24, audio.sampleRate, true);
+  view.setUint32(28, audio.sampleRate * count * 2, true);
+  view.setUint16(32, count * 2, true);
+  view.setUint16(34, 16, true);
   writeAscii(view, 36, 'data');
-  view.setUint32(40, h.dataBytes, true);
+  view.setUint32(40, dataBytes, true);
+  const data = new Int16Array(buffer, HEADER_BYTES);
+  audio.channels.forEach((channel, c) => {
+    for (let i = 0; i < frames; i++) data[i * count + c] = channel[i];
+  });
+  return new Uint8Array(buffer);
 }
 
 function writeAscii(view: DataView, offset: number, text: string): void {
@@ -61,62 +50,49 @@ function readAscii(view: DataView, offset: number, length: number): string {
   return s;
 }
 
-/** Decodes 16-bit PCM or 32-bit float WAV. Throws on anything else. */
-export function decodeWav(bytes: Uint8Array): PcmAudio {
+/** Decodes a 16-bit PCM WAV. Throws on anything else. */
+export function decodeWav(bytes: Uint8Array): Pcm16 {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (readAscii(view, 0, 4) !== 'RIFF' || readAscii(view, 8, 4) !== 'WAVE') {
-    throw new Error('Not a WAV file');
-  }
-  let offset = 12;
-  let format = 0;
-  let channelCount = 0;
-  let sampleRate = 0;
-  let bitsPerSample = 0;
-  while (offset + 8 <= bytes.byteLength) {
+  if (bytes.byteLength < 12 || readAscii(view, 0, 4) !== 'RIFF' || readAscii(view, 8, 4) !== 'WAVE') throw new Error('Not a WAV file');
+  let format: { readonly code: number; readonly count: number; readonly sampleRate: number; readonly bits: number } | null = null;
+  for (let offset = 12; offset + 8 <= bytes.byteLength; ) {
     const id = readAscii(view, offset, 4);
     const size = view.getUint32(offset + 4, true);
     const body = offset + 8;
     if (id === 'fmt ') {
-      format = view.getUint16(body, true);
-      channelCount = view.getUint16(body + 2, true);
-      sampleRate = view.getUint32(body + 4, true);
-      bitsPerSample = view.getUint16(body + 14, true);
-      if (format === 0xfffe) format = view.getUint16(body + 24, true);
+      format = { code: view.getUint16(body, true), count: view.getUint16(body + 2, true), sampleRate: view.getUint32(body + 4, true), bits: view.getUint16(body + 14, true) };
     } else if (id === 'data') {
-      const dataSize = Math.min(size, bytes.byteLength - body);
-      return readSamples(view, body, dataSize, { format, channelCount, sampleRate, bitsPerSample });
+      if (format?.code !== 1 || format.bits !== 16) throw new Error('Unsupported WAV format (16-bit PCM expected)');
+      return { sampleRate: format.sampleRate, channels: readChannels(view, body, Math.min(size, bytes.byteLength - body), format.count) };
     }
     offset = body + size + (size % 2);
   }
   throw new Error('WAV file has no data chunk');
 }
 
-function readSamples(
-  view: DataView,
-  start: number,
-  size: number,
-  f: { format: number; channelCount: number; sampleRate: number; bitsPerSample: number },
-): PcmAudio {
-  const isPcm16 = f.format === 1 && f.bitsPerSample === 16;
-  const isFloat32 = f.format === 3 && f.bitsPerSample === 32;
-  if (!isPcm16 && !isFloat32) throw new Error(`Unsupported WAV format ${f.format}/${f.bitsPerSample}-bit`);
-  const bytesPerSample = f.bitsPerSample / 8;
-  const frames = Math.floor(size / (bytesPerSample * f.channelCount));
-  const channels = Array.from({ length: f.channelCount }, () => new Float32Array(frames));
-  let offset = start;
-  for (let i = 0; i < frames; i++) {
-    for (let c = 0; c < f.channelCount; c++) {
-      channels[c][i] = isPcm16 ? view.getInt16(offset, true) / 32768 : view.getFloat32(offset, true);
-      offset += bytesPerSample;
-    }
-  }
-  return { sampleRate: f.sampleRate, channels };
+function readChannels(view: DataView, start: number, size: number, count: number): Int16Array[] {
+  const frames = Math.floor(size / (2 * count));
+  return Array.from({ length: count }, (_v, c) => {
+    const out = new Int16Array(frames);
+    for (let i = 0; i < frames; i++) out[i] = view.getInt16(start + (i * count + c) * 2, true);
+    return out;
+  });
 }
 
-export function mixToMono(channels: readonly Float32Array[]): Float32Array {
-  if (channels.length === 1) return channels[0];
-  const frames = channels[0].length;
-  const mono = new Float32Array(frames);
-  for (const ch of channels) for (let i = 0; i < frames; i++) mono[i] += ch[i] / channels.length;
-  return mono;
+/** Converts decoded float channels (above two channels they are mixed down to stereo) to 16-bit. */
+export function pcmFromFloat(channels: readonly Float32Array[], sampleRate: number): Pcm16 {
+  const count = Math.min(2, channels.length);
+  return {
+    sampleRate,
+    channels: Array.from({ length: count }, (_v, c) => {
+      const sources = channels.length <= 2 ? [channels[c]] : channels.filter((_ch, i) => i % 2 === c);
+      const out = new Int16Array(channels[0].length);
+      for (let i = 0; i < out.length; i++) {
+        let sum = 0;
+        for (const s of sources) sum += s[i];
+        out[i] = toInt16(sum / sources.length);
+      }
+      return out;
+    }),
+  };
 }

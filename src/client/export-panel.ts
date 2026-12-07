@@ -1,5 +1,6 @@
 // MP4 export with progress, cancel and clear error reporting. Works with
 // either engine (local server or in-browser).
+import { mergeContiguous } from '../shared/edits.ts';
 import { errorMessage, h } from './dom.ts';
 import type { AppState, Store } from './state.ts';
 import type { Engine, ExportHandle, ExportUpdate } from './engine/types.ts';
@@ -25,19 +26,19 @@ export class ExportPanel {
     this.cancel = h('button', { class: 'button', id: 'export-cancel', onclick: () => void this.stop() }, 'Cancel');
     this.bar = h('progress', { id: 'export-progress', max: 1, value: 0 });
     this.status = h('p', { class: 'hint', id: 'export-status' });
-    this.link = h('a', { class: 'button primary', id: 'export-download' }, 'Download MP4');
+    this.link = h('a', { class: 'button', id: 'export-download' }, 'Download MP4');
     this.errorBox = h('p', { class: 'error', id: 'export-error', role: 'alert' });
     root.replaceChildren(
-      h('h2', {}, 'Export'),
-      h('p', { class: 'hint' }, '1080 × 1920 · 30 fps · H.264 + AAC. Uses your MP3’s audio and the exact preview composition.'),
-      h('div', { class: 'row' }, this.button, this.cancel),
+      h('div', { class: 'export-actions' }, this.button, this.link, this.cancel),
       this.bar,
       this.status,
-      this.link,
       this.errorBox,
     );
     store.subscribe((s, prev) => {
-      if (s.project !== prev.project) void this.checkSupport();
+      if (s.project?.id !== prev.project?.id) {
+        if (!this.active) this.job = null; // a finished video belongs to the previous recording
+        void this.checkSupport();
+      }
       this.paint(s);
     });
     this.paint(store.state);
@@ -57,7 +58,7 @@ export class ExportPanel {
     if (!state.project) return;
     this.error = null;
     try {
-      this.handle = await this.engine.startExport(state.scene, (update) => {
+      this.handle = await this.engine.startExport({ scene: state.scene, clips: mergeContiguous(state.edits.present), radio: state.radio, speed: state.speed }, (update) => {
         this.job = update;
         this.paint(this.store.state);
       });
@@ -80,14 +81,14 @@ export class ExportPanel {
     const job = this.job;
     this.button.disabled = !state.project || this.active || this.unsupported !== null;
     this.cancel.hidden = !this.active;
-    this.bar.hidden = !job || job.status === 'cancelled';
+    this.bar.hidden = !this.active;
     this.bar.value = job ? job.framesDone / Math.max(1, job.totalFrames) : 0;
     this.link.hidden = job?.status !== 'done' || !job.downloadUrl;
     if (job?.status === 'done' && job.downloadUrl) {
       this.link.href = job.downloadUrl;
       this.link.download = job.downloadName;
     }
-    this.status.textContent = job ? statusText(job) : '';
+    this.status.textContent = job ? statusText(job) : '1080 × 1920 · 30 fps · what you see and hear now';
     const failure = job?.status === 'failed' ? job.error : null;
     this.errorBox.textContent = this.unsupported ?? this.error ?? (failure ? `Export failed: ${failure}` : '');
   }
@@ -97,11 +98,11 @@ function statusText(job: ExportUpdate): string {
   const pctDone = Math.round((job.framesDone / Math.max(1, job.totalFrames)) * 100);
   switch (job.status) {
     case 'running':
-      return `Rendering frame ${job.framesDone} of ${job.totalFrames} (${pctDone}%)`;
+      return job.framesDone === 0 ? 'Preparing the audio…' : `Rendering frame ${job.framesDone} of ${job.totalFrames} (${pctDone}%)`;
     case 'encoding':
       return 'Finishing the MP4…';
     case 'done':
-      return 'Done. Your MP4 is ready.';
+      return 'Your MP4 is ready. Later changes need a new export.';
     case 'cancelled':
       return 'Export cancelled. No file was kept.';
     case 'failed':

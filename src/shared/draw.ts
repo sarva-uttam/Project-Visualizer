@@ -5,12 +5,11 @@ import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
   artworkRect,
-  TIMELINE_PX_PER_SECOND,
-  timelineLayout,
   waveformGeometry,
   type SceneSettings,
 } from './scene.ts';
-import { PEAK_RATE, timelineBars, type TimelineBar, type VisualData } from './visual.ts';
+import type { VisualData } from './visual.ts';
+import { POINT_STEP, WAVE_LAYERS, waveShape } from './waves.ts';
 import { layoutOverlayText, overlayFont, trademarkRect } from './overlay.ts';
 
 const TEXT_COLOR = '#FFFFFF';
@@ -33,13 +32,10 @@ const VIGNETTE_STOPS: ReadonlyArray<readonly [number, number]> = [
   [1, 0],
 ];
 /** Vignette colour per background: a dark shade of the chroma green, black otherwise. */
-const VIGNETTE_RGB: Readonly<Record<SceneSettings['background'], string>> = { green: '0,40,14', black: '0,0,0' };
-const GLOW_FACTOR = 2.5;
-const TIMELINE_BAR_SPACING = TIMELINE_PX_PER_SECOND / PEAK_RATE;
-/** Gap between neighbouring bars, in output pixels (bars sit 6 px apart). */
-const BAR_GAP_PX = 2;
-/** Bars shorter than this (half-height, px) are left out; the baseline already covers them. */
-const MIN_BAR_PX = 0.5;
+const VIGNETTE_RGB: Readonly<Record<SceneSettings['background'], string>> = { green: '0,40,14', black: '0,0,0', artwork: '0,0,0' };
+const GLOW_FACTOR = 4;
+/** Thickness of the outer layers compared with the main line. */
+const OUTER_THICKNESS = 0.7;
 
 export interface ImageLike {
   readonly width: number;
@@ -61,6 +57,7 @@ export interface DrawContext<TImage> {
   save(): void;
   restore(): void;
   fillRect(x: number, y: number, w: number, h: number): void;
+  clearRect(x: number, y: number, w: number, h: number): void;
   drawImage(image: TImage, dx: number, dy: number, dw: number, dh: number): void;
   createLinearGradient(x0: number, y0: number, x1: number, y1: number): { addColorStop(offset: number, color: string): void };
   beginPath(): void;
@@ -73,18 +70,24 @@ export interface DrawContext<TImage> {
 
 /**
  * Everything that does not move: background, artwork, vignette, then the two
- * overlays (text top left, trademark bottom right) above them.
+ * overlays (text top left, trademark bottom right) above them. `overVideo`
+ * leaves the background transparent for a moving picture underneath.
  */
 export function drawBase<TImage extends ImageLike>(
   ctx: DrawContext<TImage>,
   scene: SceneSettings,
   artwork: TImage | null,
   trademark: TImage | null = null,
+  overVideo = false,
 ): void {
   ctx.save();
-  ctx.fillStyle = BACKGROUND_COLORS[scene.background];
-  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-  if (artwork && artwork.width > 0 && artwork.height > 0) {
+  if (overVideo) {
+    ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  } else {
+    ctx.fillStyle = BACKGROUND_COLORS[scene.background];
+    ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  }
+  if (!overVideo && scene.background === 'artwork' && artwork && artwork.width > 0 && artwork.height > 0) {
     const r = artworkRect(artwork.width, artwork.height, scene.framing);
     ctx.drawImage(artwork, r.x, r.y, r.width, r.height);
   }
@@ -133,50 +136,52 @@ export function drawOverlayText<TImage>(ctx: DrawContext<TImage>, text: string):
 }
 
 /**
- * The line across the whole canvas: a straight baseline from edge to edge,
- * plus thin vertical bars mirrored above and below it for the scrolling
- * timeline. Drawn as one stroke so colour, thickness and glow match.
+ * The radio waves: layered curves over the active width, running into one
+ * straight line from edge to edge of the canvas. In silence every layer lies
+ * on that line.
  */
-export function drawWaveform<TImage>(ctx: DrawContext<TImage>, scene: SceneSettings, bars: readonly TimelineBar[]): void {
+export function drawWaves<TImage>(ctx: DrawContext<TImage>, scene: SceneSettings, visual: VisualData | null, t: number): void {
   const g = waveformGeometry(scene.waveform);
-  const style = scene.waveform;
-  const spacing = TIMELINE_BAR_SPACING;
+  const { color, thickness } = scene.waveform;
+  const points = Math.round((g.x1 - g.x0) / POINT_STEP);
+  const curves = waveShape(visual, t, points);
   ctx.save();
-  ctx.strokeStyle = style.color;
-  ctx.lineWidth = style.thickness;
+  ctx.strokeStyle = color;
   ctx.lineCap = 'butt';
-  ctx.lineJoin = 'miter';
-  ctx.shadowColor = style.color;
-  ctx.shadowBlur = style.thickness * GLOW_FACTOR;
-  ctx.beginPath();
-  ctx.moveTo(-style.thickness, g.y);
-  ctx.lineTo(CANVAS_WIDTH + style.thickness, g.y);
-  ctx.stroke();
-  ctx.lineWidth = Math.max(1, Math.min(style.thickness, spacing - BAR_GAP_PX));
-  ctx.beginPath();
-  for (const bar of bars) {
-    const h = bar.value * g.amplitude;
-    if (h < MIN_BAR_PX) continue;
-    ctx.moveTo(bar.x, g.y - h);
-    ctx.lineTo(bar.x, g.y + h);
-  }
-  ctx.stroke();
+  ctx.lineJoin = 'round';
+  WAVE_LAYERS.forEach((layer, n) => {
+    const main = layer.offset === 0;
+    ctx.globalAlpha = layer.opacity;
+    ctx.lineWidth = main ? thickness : Math.max(1, thickness * OUTER_THICKNESS);
+    ctx.shadowColor = color;
+    ctx.shadowBlur = main ? thickness * GLOW_FACTOR : 0;
+    ctx.beginPath();
+    ctx.moveTo(-thickness, g.y);
+    for (let i = 0; i <= points; i++) ctx.lineTo(g.x0 + ((g.x1 - g.x0) * i) / points, g.y - curves[n][i] * g.amplitude);
+    ctx.lineTo(CANVAS_WIDTH + thickness, g.y);
+    ctx.stroke();
+  });
   ctx.restore();
 }
 
-/** Timeline bars for time t (none without data). */
-export function waveformBars(scene: SceneSettings, visual: VisualData | null, t: number): TimelineBar[] {
-  return timelineBars(visual, t, timelineLayout(scene.waveform));
-}
-
-/** Draws the complete frame for time t on top of a pre-rendered base layer. */
+/**
+ * Draws the complete frame for time t on top of a pre-rendered base layer.
+ * With a background video, `drawVideo` paints its picture first and the base
+ * layer (drawn with `overVideo`) goes over it.
+ */
 export function composeFrame<TImage>(
   ctx: DrawContext<TImage>,
   base: TImage,
   scene: SceneSettings,
   visual: VisualData | null,
   t: number,
+  drawVideo: (() => void) | null = null,
 ): void {
+  if (drawVideo) {
+    ctx.fillStyle = BACKGROUND_COLORS[scene.background];
+    ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+    drawVideo();
+  }
   ctx.drawImage(base, 0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-  drawWaveform(ctx, scene, waveformBars(scene, visual, t));
+  drawWaves(ctx, scene, visual, t);
 }

@@ -4,55 +4,52 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" href="data:," />
-    <title>Conversation Visualizer</title>
+    <title>Project Visualizer</title>
     <link rel="stylesheet" href="/src/client/styles.css" />
   </head>
   <body>
     <header class="topbar">
-      <h1>Conversation Visualizer</h1>
-      <span class="tagline">MP3 → 9:16 waveform video · runs on this computer only</span>
-      <div class="file-info" id="file-info"></div>
+      <h1>Project Visualizer</h1>
+      <span class="file-info" id="file-info"></span>
+      <label class="button small" id="open-another" hidden>
+        Open another recording
+        <input id="audio-input-2" class="visually-hidden" type="file" accept=".mp3,.m4a,audio/mpeg,audio/mp4,audio/x-m4a" />
+      </label>
     </header>
+    <p class="error banner" id="import-error" role="alert"></p>
 
     <section id="dropzone" class="dropzone">
-      <p><strong>Drop an MP3 here</strong> or</p>
+      <p class="drop-title">Drop a recording here</p>
       <label class="button primary">
-        Choose MP3…
-        <input id="audio-input" type="file" accept=".mp3,audio/mpeg" hidden />
+        Choose MP3 or M4A
+        <input id="audio-input" class="visually-hidden" type="file" accept=".mp3,.m4a,audio/mpeg,audio/mp4,audio/x-m4a" />
       </label>
+      <p class="hint" id="import-status" role="status"></p>
       <p class="hint" id="privacy-note"></p>
-      <p class="error" id="import-error" role="alert"></p>
     </section>
 
     <main id="editor" class="editor" hidden>
-      <aside class="column left">
-        <section class="panel" id="speakers-panel"></section>
-        <section class="panel" id="segments-panel"></section>
-      </aside>
-
-      <section class="column center">
+      <section class="stage" aria-label="Preview">
         <div class="preview-wrap">
-          <canvas id="preview" width="1080" height="1920" aria-label="Video preview (drag to reposition artwork)"></canvas>
+          <canvas id="preview" width="1080" height="1920" role="img" aria-label="Video preview. Drag to reposition the background photo or video."></canvas>
         </div>
         <div class="transport">
-          <button id="play" class="button primary" title="Play / pause (Space)">Play</button>
+          <button id="to-start" class="button" title="Back to start (Home)">Start</button>
+          <button id="play" class="button primary" title="Play or pause (Space)">Play</button>
           <span id="time" class="time">0:00.0 / 0:00.0</span>
         </div>
       </section>
 
-      <aside class="column right">
-        <section class="panel" id="scene-panel"></section>
-        <section class="panel" id="export-panel"></section>
-      </aside>
-
-      <section class="timeline-wrap">
+      <section class="timeline-wrap" aria-label="Audio editor">
         <div class="timeline-toolbar" id="timeline-toolbar"></div>
-        <canvas id="timeline" height="140"></canvas>
-        <div class="timeline-scroll">
-          <label>Timeline zoom <input id="zoom" type="range" min="1" max="40" step="1" value="1" /></label>
-          <input id="scroll" type="range" min="0" max="1000" value="0" aria-label="Scroll timeline" />
-        </div>
+        <canvas id="timeline" tabindex="0" role="application" aria-label="Audio timeline. Left and right arrows move the playhead, with Shift they select. S splits, Delete cuts the selection."></canvas>
+        <input id="scroll" type="range" min="0" max="1000" value="0" aria-label="Scroll timeline" hidden />
       </section>
+
+      <aside class="settings" aria-label="Video settings">
+        <div class="settings-scroll" id="settings-panel"></div>
+        <div class="export" id="export-panel"></div>
+      </aside>
     </main>
     <script type="module" src="/src/client/main.ts"></script>
   </body>

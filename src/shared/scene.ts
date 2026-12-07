@@ -1,16 +1,20 @@
 // Portrait canvas settings and layout math, shared by the browser preview and
 // the server-side MP4 export so both produce the same composition.
-import { clamp } from './segments.ts';
-import type { TimelineLayout } from './visual.ts';
+import { clamp } from './math.ts';
 
 export const CANVAS_WIDTH = 1080;
 export const CANVAS_HEIGHT = 1920;
 export const FPS = 30;
 
-export type BackgroundPreset = 'black' | 'green';
-export const BACKGROUND_COLORS: Readonly<Record<BackgroundPreset, string>> = {
+/** Number of the video frame on screen at time t (seconds). The small allowance absorbs rounding in t. */
+export const frameNumber = (t: number): number => Math.max(0, Math.floor(t * FPS + 0.001));
+
+/** 'artwork' shows the uploaded photo or video; the other two hide it without removing it. */
+export type Background = 'black' | 'green' | 'artwork';
+export const BACKGROUND_COLORS: Readonly<Record<Background, string>> = {
   black: '#000000',
   green: '#00B140', // chroma-key green
+  artwork: '#000000', // behind transparent images
 };
 
 export interface ArtworkFraming {
@@ -22,19 +26,19 @@ export interface ArtworkFraming {
 }
 
 export interface WaveformStyle {
-  /** Width of the moving timeline as a fraction of canvas width, centred; the baseline always spans the full width. */
+  /** Width of the moving part as a fraction of canvas width, centred; the line itself always spans the full width. */
   readonly widthFraction: number;
   /** Fraction of canvas height, measured up from the bottom edge. */
   readonly positionFromBottom: number;
   readonly color: string;
-  /** Line thickness in output pixels. */
+  /** Thickness of the main line in output pixels; the other layers are thinner. */
   readonly thickness: number;
-  /** Peak swing as a fraction of canvas height. */
+  /** Tallest swing as a fraction of canvas height. */
   readonly height: number;
 }
 
 export interface SceneSettings {
-  readonly background: BackgroundPreset;
+  readonly background: Background;
   /** 0..1 strength of the bottom vignette. */
   readonly vignette: number;
   readonly framing: ArtworkFraming;
@@ -49,25 +53,18 @@ export const DEFAULT_SCENE: SceneSettings = {
   background: 'black',
   vignette: 0.85,
   framing: { zoom: 1, offsetX: 0, offsetY: 0 },
-  waveform: { widthFraction: 0.9, positionFromBottom: 1 / 3, color: '#FFFFFF', thickness: 4, height: 0.05 },
+  waveform: { widthFraction: 0.96, positionFromBottom: 1 / 3, color: '#FFFFFF', thickness: 3, height: 0.08 },
   text: '',
   trademarkOpacity: 0.85,
 };
 
 export const MAX_OVERLAY_TEXT_CHARS = 300;
-/** Scroll speed of the timeline: output pixels per second of audio (6 px per bar at 40 bars/s). */
-export const TIMELINE_PX_PER_SECOND = 240;
-/** Share of the moving section over which old bars fade out (left) and new bars fade in (right). */
-export const TIMELINE_FADE_LEFT = 0.12;
-export const TIMELINE_FADE_RIGHT = 0.015;
-/** The old default width (one third), migrated to the timeline's default. */
-const LEGACY_DEFAULT_WIDTH = 1 / 3;
 
 export const LIMITS = {
   zoom: [1, 4],
   offset: [-1, 1],
   vignette: [0, 1],
-  widthFraction: [0.3, 0.96],
+  widthFraction: [0.3, 1],
   positionFromBottom: [0.05, 0.95],
   thickness: [1, 16],
   height: [0.01, 0.15],
@@ -105,12 +102,6 @@ export interface WaveformGeometry {
   readonly amplitude: number;
 }
 
-/** Where the scrolling timeline sits and how fast it moves. */
-export function timelineLayout(style: WaveformStyle, w = CANVAS_WIDTH): TimelineLayout {
-  const g = waveformGeometry(style, w);
-  return { x0: g.x0, x1: g.x1, pxPerSecond: TIMELINE_PX_PER_SECOND, fadeLeft: TIMELINE_FADE_LEFT, fadeRight: TIMELINE_FADE_RIGHT };
-}
-
 /** Normalises line endings, removes control characters (except line breaks) and caps the length. */
 export function sanitizeOverlayText(input: unknown): string {
   if (typeof input !== 'string') return '';
@@ -137,7 +128,7 @@ export function parseScene(input: unknown): SceneSettings {
   const w = (s.waveform ?? {}) as Record<string, unknown>;
   const d = DEFAULT_SCENE;
   return {
-    background: s.background === 'green' ? 'green' : 'black',
+    background: s.background === 'green' || s.background === 'artwork' ? s.background : 'black',
     vignette: num(s.vignette, d.vignette, LIMITS.vignette),
     framing: {
       zoom: num(f.zoom, d.framing.zoom, LIMITS.zoom),
@@ -145,7 +136,7 @@ export function parseScene(input: unknown): SceneSettings {
       offsetY: num(f.offsetY, 0, LIMITS.offset),
     },
     waveform: {
-      widthFraction: Math.abs(Number(w.widthFraction) - LEGACY_DEFAULT_WIDTH) < 1e-6 ? d.waveform.widthFraction : num(w.widthFraction, d.waveform.widthFraction, LIMITS.widthFraction),
+      widthFraction: num(w.widthFraction, d.waveform.widthFraction, LIMITS.widthFraction),
       positionFromBottom: num(w.positionFromBottom, d.waveform.positionFromBottom, LIMITS.positionFromBottom),
       color: typeof w.color === 'string' && COLOR_PATTERN.test(w.color) ? w.color : d.waveform.color,
       thickness: num(w.thickness, d.waveform.thickness, LIMITS.thickness),

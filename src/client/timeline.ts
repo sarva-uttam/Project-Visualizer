@@ -1,248 +1,318 @@
-// Timeline: overview of the original recording with speaker turns.
-// - click empty space: seek
-// - drag on empty space: mark a new turn for the "Mark as" speaker
-// - click a turn: select it (and seek)
-// - drag a turn's edge: adjust its boundary
-import { addSegment, setSegmentBounds, type Segment } from '../shared/segments.ts';
-import { speakerColor, speakerName, type Store } from './state.ts';
+// The audio editing timeline: the edited recording as a row of clips.
+// - top ruler, or a click anywhere: move the playhead
+// - drag across the waveform: select a time range
+// - double-click: select the whole clip
+// - drag a clip's end: trim it (or pull trimmed audio back)
+import { editedLength, placeClips, trimLimits, type ClipEdge, type PlacedClip } from '../shared/edits.ts';
+import { clamp } from '../shared/math.ts';
+import { PEAK_SAMPLES } from '../shared/peaks.ts';
+import { heardRate, type Store } from './state.ts';
 
+const RULER_PX = 20;
 const EDGE_GRAB_PX = 7;
 const DRAG_THRESHOLD_PX = 4;
-const PEAKS_PER_SECOND = 100;
+const SNAP_PX = 6;
+const SCRUB_MS = 120;
+const MIN_VIEW_SECONDS = 1;
+const COLORS = {
+  background: '#101216', ruler: '#9AA0A6', clip: '#20242C', clipEdge: '#59616F', wave: '#C9CED6', handle: '#F5A524',
+  selection: 'rgba(245,165,36,0.28)', selectionEdge: '#F5A524', removed: 'rgba(255,107,107,0.5)', restored: 'rgba(124,255,178,0.4)', playhead: '#FF5A5A',
+} as const;
 
 type Drag =
-  | { kind: 'create'; startX: number; startT: number; currentT: number; moved: boolean }
-  | { kind: 'edge'; id: string; edge: 'start' | 'end' }
-  | { kind: 'click'; startX: number; segmentId: string | null };
+  | { readonly kind: 'scrub'; readonly soughtAt: number }
+  | { readonly kind: 'select'; readonly x: number; readonly from: number; readonly moved: boolean }
+  | { readonly kind: 'trim'; readonly clip: PlacedClip; readonly edge: ClipEdge; readonly x: number; readonly position: number };
+
+export interface TimelineHooks {
+  playhead(): number;
+  playing(): boolean;
+  seek(samples: number): void;
+  /** Applies a finished trim. */
+  trim(id: string, edge: ClipEdge, sourcePosition: number): void;
+  /** The visible part changed (for the scroll bar): 0..1 position, and whether there is anything to scroll. */
+  viewChanged(scroll: number, scrollable: boolean): void;
+}
 
 export class Timeline {
-  private readonly ctx: CanvasRenderingContext2D;
-  private peaks: Uint8Array = new Uint8Array(0);
-  private zoom = 1;
-  private scroll = 0; // 0..1 of the scrollable range
-  private drag: Drag | null = null;
   private readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D;
+  private readonly still = document.createElement('canvas');
   private readonly store: Store;
-  private readonly getTime: () => number;
-  private readonly seek: (t: number) => void;
-  private readonly newId: () => string;
+  private readonly hooks: TimelineHooks;
+  private peaks: Uint8Array = new Uint8Array(0);
+  private peaksVersion = 0;
+  private zoom = 0; // 0 = everything, 1 = one second across
+  private viewStart = 0; // samples
+  private drag: Drag | null = null;
+  private stillKey = '';
 
-  constructor(
-    canvas: HTMLCanvasElement,
-    store: Store,
-    getTime: () => number,
-    seek: (t: number) => void,
-    newId: () => string,
-  ) {
+  constructor(canvas: HTMLCanvasElement, store: Store, hooks: TimelineHooks) {
     this.canvas = canvas;
     this.store = store;
-    this.getTime = getTime;
-    this.seek = seek;
-    this.newId = newId;
+    this.hooks = hooks;
+    store.subscribe((s, previous) => {
+      if (s.edits !== previous.edits) this.drag = null; // e.g. undo during a drag
+    });
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D is not available.');
     this.ctx = ctx;
     canvas.addEventListener('pointerdown', (e) => this.onDown(e));
     canvas.addEventListener('pointermove', (e) => this.onMove(e));
     canvas.addEventListener('pointerup', (e) => this.onUp(e));
+    canvas.addEventListener('pointercancel', () => (this.drag = null));
+    canvas.addEventListener('dblclick', (e) => this.selectClip(e));
     new ResizeObserver(() => this.resize()).observe(canvas);
     this.resize();
   }
 
   setPeaks(peaks: Uint8Array): void {
     this.peaks = peaks;
+    this.peaksVersion++;
+    this.viewStart = 0;
   }
 
+  /** 0 shows everything, 1 shows one second. Keeps the playhead in place. */
   setZoom(zoom: number): void {
-    this.zoom = Math.max(1, zoom);
+    const x = clamp((this.hooks.playhead() - this.viewStart) / this.span, 0, 1);
+    this.zoom = clamp(zoom, 0, 1);
+    this.setView(this.hooks.playhead() - x * this.span);
   }
 
   setScroll(fraction: number): void {
-    this.scroll = Math.max(0, Math.min(1, fraction));
+    this.setView((this.length - this.span) * fraction);
   }
 
-  private get duration(): number {
-    return this.store.state.project?.duration ?? 1;
+  private setView(start: number): void {
+    const room = Math.max(0, this.length - this.span);
+    this.viewStart = clamp(start, 0, room);
+    this.hooks.viewChanged(room > 0 ? this.viewStart / room : 0, room > 1);
   }
 
-  private viewRange(): [number, number] {
-    const span = this.duration / this.zoom;
-    const start = (this.duration - span) * this.scroll;
-    return [start, start + span];
+  private get rate(): number {
+    return this.store.state.project?.sampleRate ?? 48000;
+  }
+
+  private get length(): number {
+    return Math.max(1, editedLength(this.store.state.edits.present));
+  }
+
+  /** Visible samples. */
+  private get span(): number {
+    const closest = Math.min(this.length, MIN_VIEW_SECONDS * this.rate);
+    return this.length * (closest / this.length) ** this.zoom;
   }
 
   private resize(): void {
     const ratio = window.devicePixelRatio || 1;
-    this.canvas.width = Math.round(this.canvas.clientWidth * ratio);
-    this.canvas.height = Math.round(this.canvas.clientHeight * ratio);
+    this.canvas.width = this.still.width = Math.max(1, Math.round(this.canvas.clientWidth * ratio));
+    this.canvas.height = this.still.height = Math.max(1, Math.round(this.canvas.clientHeight * ratio));
+    this.stillKey = '';
   }
 
-  private xToTime(clientX: number): number {
+  private toSample(clientX: number): number {
     const rect = this.canvas.getBoundingClientRect();
-    const [a, b] = this.viewRange();
-    return a + ((clientX - rect.left) / rect.width) * (b - a);
+    return clamp(Math.round(this.viewStart + ((clientX - rect.left) / rect.width) * this.span), 0, this.length);
   }
 
-  private timeToX(t: number): number {
-    const [a, b] = this.viewRange();
-    return ((t - a) / (b - a)) * this.canvas.clientWidth;
+  /** Selections stick to nearby clip ends, so cutting "to the end" leaves no sliver. */
+  private snap(sample: number): number {
+    const reach = (SNAP_PX / this.canvas.clientWidth) * this.span;
+    const ends = [...placeClips(this.store.state.edits.present).map((c) => c.at), this.length];
+    return ends.find((end) => Math.abs(end - sample) <= reach) ?? sample;
   }
 
-  private hit(clientX: number): { segment: Segment | null; edge: 'start' | 'end' | null } {
-    const x = clientX - this.canvas.getBoundingClientRect().left;
-    for (const s of this.store.state.segments) {
-      if (Math.abs(this.timeToX(s.start) - x) <= EDGE_GRAB_PX) return { segment: s, edge: 'start' };
-      if (Math.abs(this.timeToX(s.end) - x) <= EDGE_GRAB_PX) return { segment: s, edge: 'end' };
+  private toX(sample: number): number {
+    return ((sample - this.viewStart) / this.span) * this.canvas.clientWidth;
+  }
+
+  /** The clip end under the pointer. At a join, the side the pointer is on decides which clip is meant. */
+  private edgeAt(e: PointerEvent): { clip: PlacedClip; edge: ClipEdge } | null {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    if (e.clientY - rect.top < RULER_PX) return null;
+    for (const clip of placeClips(this.store.state.edits.present)) {
+      const left = x - this.toX(clip.at);
+      const right = this.toX(clip.at + clip.end - clip.start) - x;
+      const reach = Math.min(EDGE_GRAB_PX, (left + right) / 3);
+      if (left >= 0 && left <= reach) return { clip, edge: 'start' };
+      if (right >= 0 && right <= reach) return { clip, edge: 'end' };
     }
-    const t = this.xToTime(clientX);
-    const inside = this.store.state.segments.find((s) => t >= s.start && t < s.end) ?? null;
-    return { segment: inside, edge: null };
+    return null;
   }
 
   private onDown(e: PointerEvent): void {
-    if (!this.store.state.project) return;
+    if (!this.store.state.project || e.button !== 0) return;
     this.canvas.setPointerCapture(e.pointerId);
-    const { segment, edge } = this.hit(e.clientX);
-    if (segment && edge) {
-      this.drag = { kind: 'edge', id: segment.id, edge };
-      this.store.update({ selectedId: segment.id });
-    } else if (segment) {
-      this.drag = { kind: 'click', startX: e.clientX, segmentId: segment.id };
+    const grabbed = this.edgeAt(e);
+    if (grabbed) {
+      this.drag = { kind: 'trim', ...grabbed, x: e.clientX, position: grabbed.clip[grabbed.edge] };
+    } else if (e.clientY - this.canvas.getBoundingClientRect().top < RULER_PX) {
+      this.drag = { kind: 'scrub', soughtAt: e.timeStamp };
+      this.hooks.seek(this.toSample(e.clientX));
     } else {
-      const t = this.xToTime(e.clientX);
-      this.drag = { kind: 'create', startX: e.clientX, startT: t, currentT: t, moved: false };
+      this.drag = { kind: 'select', x: e.clientX, from: this.toSample(e.clientX), moved: false };
     }
   }
 
   private onMove(e: PointerEvent): void {
-    if (!this.drag) {
-      const { edge } = this.hit(e.clientX);
-      this.canvas.style.cursor = edge ? 'ew-resize' : 'crosshair';
-      return;
-    }
-    const t = Math.max(0, Math.min(this.duration, this.xToTime(e.clientX)));
-    if (this.drag.kind === 'edge') {
-      const { id, edge } = this.drag;
-      this.store.update((s) => ({ segments: setSegmentBounds(s.segments, id, { [edge]: t }, this.duration) }));
-    } else if (this.drag.kind === 'create') {
-      this.drag = { ...this.drag, currentT: t, moved: this.drag.moved || Math.abs(e.clientX - this.drag.startX) > DRAG_THRESHOLD_PX };
+    const { drag } = this;
+    if (!drag) {
+      this.canvas.style.cursor = this.edgeAt(e) ? 'ew-resize' : 'text';
+    } else if (drag.kind === 'scrub') {
+      if (this.hooks.playing() && e.timeStamp - drag.soughtAt < SCRUB_MS) return; // each jump restarts the sound
+      this.drag = { ...drag, soughtAt: e.timeStamp };
+      this.hooks.seek(this.toSample(e.clientX));
+    } else if (drag.kind === 'select') {
+      const moved = drag.moved || Math.abs(e.clientX - drag.x) > DRAG_THRESHOLD_PX;
+      this.drag = { ...drag, moved };
+      const [from, to] = [this.snap(drag.from), this.snap(this.toSample(e.clientX))];
+      if (moved) this.store.update({ selection: to === from ? null : { start: Math.min(from, to), end: Math.max(from, to) } });
+    } else {
+      const { edits, project } = this.store.state;
+      const limits = trimLimits(edits.present, drag.clip.id, drag.edge, Math.round((project?.duration ?? 0) * this.rate));
+      const delta = ((e.clientX - drag.x) / this.canvas.clientWidth) * this.span;
+      this.drag = { ...drag, position: clamp(Math.round(drag.clip[drag.edge] + delta), ...limits) };
     }
   }
 
   private onUp(e: PointerEvent): void {
-    const drag = this.drag;
+    const { drag } = this;
     this.drag = null;
-    if (!drag) return;
-    if (drag.kind === 'create') {
-      if (drag.moved) {
-        const id = this.newId();
-        this.store.update((s) => {
-          const segments = addSegment(s.segments, { id, start: drag.startT, end: drag.currentT, speakerId: s.markSpeakerId }, this.duration);
-          return { segments, selectedId: segments.some((x) => x.id === id) ? id : s.selectedId };
-        });
-      } else {
-        this.store.update({ selectedId: null });
-        this.seek(drag.startT);
-      }
-    } else if (drag.kind === 'click' && Math.abs(e.clientX - drag.startX) <= DRAG_THRESHOLD_PX) {
-      this.store.update({ selectedId: drag.segmentId });
-      this.seek(this.xToTime(e.clientX));
+    if (drag?.kind === 'scrub') this.hooks.seek(this.toSample(e.clientX));
+    else if (drag?.kind === 'trim') this.hooks.trim(drag.clip.id, drag.edge, drag.position);
+    else if (drag?.kind === 'select' && !drag.moved) {
+      this.store.update({ selection: null });
+      this.hooks.seek(this.toSample(e.clientX));
     }
   }
 
+  private selectClip(e: MouseEvent): void {
+    const at = this.toSample(e.clientX);
+    const clip = placeClips(this.store.state.edits.present).find((c) => at >= c.at && at < c.at + c.end - c.start);
+    if (clip) this.store.update({ selection: { start: clip.at, end: clip.at + clip.end - clip.start } });
+  }
+
+  /** Called every animation frame; clips and waveform are only redrawn when they change. */
   draw(): void {
-    const { ctx, canvas } = this;
+    const { ctx, canvas, store } = this;
+    if (!store.state.project) return;
+    const playhead = this.hooks.playhead();
+    if (this.hooks.playing() && !this.drag && (playhead > this.viewStart + this.span || playhead < this.viewStart)) this.setView(playhead);
+    if (this.viewStart > Math.max(0, this.length - this.span)) this.setView(this.viewStart);
+    const key = JSON.stringify([store.state.edits.present, store.state.selection, store.state.speed.rate, this.viewStart, this.zoom, this.peaksVersion, this.drag]);
+    if (key !== this.stillKey) {
+      this.stillKey = key;
+      this.drawStill();
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this.still, 0, 0);
     const ratio = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth;
-    const hgt = canvas.clientHeight;
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.fillStyle = '#121418';
-    ctx.fillRect(0, 0, w, hgt);
-    const state = this.store.state;
-    if (!state.project) return;
-    const [a, b] = this.viewRange();
-    const mid = hgt / 2 + 8;
+    ctx.fillStyle = COLORS.playhead;
+    ctx.fillRect(clamp(this.toX(playhead), 1, canvas.clientWidth - 1) - 1, 0, 2, canvas.clientHeight);
+  }
 
-    // Speaker turns
-    for (const s of state.segments) {
-      if (s.end < a || s.start > b) continue;
-      const x0 = this.timeToX(s.start);
-      const x1 = this.timeToX(s.end);
-      const color = speakerColor(state.speakers, s.speakerId);
-      ctx.globalAlpha = s.overlap ? 0.18 : 0.28;
-      ctx.fillStyle = color;
-      ctx.fillRect(x0, 18, x1 - x0, hgt - 18);
-      ctx.globalAlpha = 1;
-      if (s.overlap) drawHatch(ctx, x0, 18, x1 - x0, hgt - 18);
-      ctx.fillStyle = color;
-      ctx.fillRect(x0, 18, x1 - x0, 3);
-      ctx.strokeStyle = s.id === state.selectedId ? '#FFFFFF' : color;
-      ctx.lineWidth = s.id === state.selectedId ? 2 : 1;
-      ctx.strokeRect(x0 + 0.5, 18.5, x1 - x0 - 1, hgt - 19);
-      ctx.fillStyle = '#E8EAED';
-      ctx.font = '11px system-ui, sans-serif';
-      const label = s.overlap ? `Overlap` : speakerName(state.speakers, s.speakerId);
-      if (x1 - x0 > 30) ctx.fillText(label, x0 + 4, 32, x1 - x0 - 8);
+  private drawStill(): void {
+    const ctx = this.still.getContext('2d')!;
+    const ratio = window.devicePixelRatio || 1;
+    const { clientWidth: w, clientHeight: h } = this.canvas;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.fillStyle = COLORS.background;
+    ctx.fillRect(0, 0, w, h);
+    const { selection, edits } = this.store.state;
+    for (const clip of placeClips(edits.present)) this.drawClip(ctx, clip, w, h);
+    if (selection) {
+      const x0 = this.toX(selection.start);
+      const x1 = this.toX(selection.end);
+      ctx.fillStyle = COLORS.selection;
+      ctx.fillRect(x0, RULER_PX, x1 - x0, h - RULER_PX);
+      ctx.fillStyle = COLORS.selectionEdge;
+      ctx.fillRect(x0, RULER_PX, 1, h - RULER_PX);
+      ctx.fillRect(x1 - 1, RULER_PX, 1, h - RULER_PX);
     }
+    if (this.drag?.kind === 'trim') this.drawTrim(ctx, this.drag, w, h);
+    this.drawRuler(ctx);
+  }
 
-    // Original-audio peaks
-    ctx.fillStyle = '#5F6672';
-    const first = Math.max(0, Math.floor(a * PEAKS_PER_SECOND));
-    const last = Math.min(this.peaks.length, Math.ceil(b * PEAKS_PER_SECOND));
-    const perPx = (last - first) / w;
-    for (let x = 0; x < w; x++) {
-      const i0 = first + Math.floor(x * perPx);
-      const i1 = Math.max(i0 + 1, first + Math.floor((x + 1) * perPx));
+  private drawClip(ctx: CanvasRenderingContext2D, clip: PlacedClip, w: number, h: number): void {
+    const x0 = this.toX(clip.at);
+    const x1 = this.toX(clip.at + clip.end - clip.start);
+    if (x1 < 0 || x0 > w) return;
+    const inset = Math.min(1, (x1 - x0) / 4);
+    ctx.fillStyle = COLORS.clip;
+    ctx.beginPath();
+    ctx.roundRect(x0 + inset, RULER_PX, Math.max(1, x1 - x0 - 2 * inset), h - RULER_PX, 5);
+    ctx.fill();
+    ctx.strokeStyle = COLORS.clipEdge;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = COLORS.wave;
+    this.drawPeaks(ctx, Math.max(0, x0 + inset), Math.min(w, x1 - inset), (x) => clip.start + this.viewStart + (x / w) * this.span - clip.at, h);
+    if (x1 - x0 < 24) return;
+    ctx.fillStyle = COLORS.handle;
+    const top = RULER_PX + (h - RULER_PX) / 2 - 13;
+    ctx.fillRect(x0 + 3, top, 3, 26);
+    ctx.fillRect(x1 - 6, top, 3, 26);
+  }
+
+  private drawPeaks(ctx: CanvasRenderingContext2D, from: number, to: number, sourceAt: (x: number) => number, h: number): void {
+    const mid = RULER_PX + (h - RULER_PX) / 2;
+    for (let x = Math.ceil(from); x < to; x++) {
+      const a = Math.max(0, Math.floor(sourceAt(x) / PEAK_SAMPLES));
+      const b = Math.max(a + 1, Math.floor(sourceAt(x + 1) / PEAK_SAMPLES));
       let peak = 0;
-      for (let i = i0; i < i1 && i < this.peaks.length; i++) peak = Math.max(peak, this.peaks[i]);
-      const h = (peak / 255) * (hgt - 40);
-      ctx.fillRect(x, mid - h / 2, 1, Math.max(1, h));
+      for (let i = a; i < b && i < this.peaks.length; i++) peak = Math.max(peak, this.peaks[i]);
+      // Square root makes quiet speech visible at this height.
+      const size = Math.sqrt(peak / 255) * (h - RULER_PX - 12);
+      ctx.fillRect(x, mid - size / 2, 1, Math.max(1, size));
     }
+  }
 
-    // Pending new turn
-    if (this.drag?.kind === 'create' && this.drag.moved) {
-      const x0 = this.timeToX(Math.min(this.drag.startT, this.drag.currentT));
-      const x1 = this.timeToX(Math.max(this.drag.startT, this.drag.currentT));
-      ctx.fillStyle = 'rgba(255,255,255,0.15)';
-      ctx.fillRect(x0, 18, x1 - x0, hgt - 18);
+  /** While trimming, nothing moves yet: red marks what goes away, green what comes back. */
+  private drawTrim(ctx: CanvasRenderingContext2D, drag: Extract<Drag, { kind: 'trim' }>, w: number, h: number): void {
+    const { clip, edge, position } = drag;
+    const delta = position - clip[edge];
+    const base = edge === 'start' ? clip.at : clip.at + clip.end - clip.start;
+    const [x0, x1] = [this.toX(base), this.toX(base + delta)].sort((a, b) => a - b);
+    const removing = edge === 'start' ? delta > 0 : delta < 0;
+    if (!removing && delta !== 0) {
+      ctx.fillStyle = COLORS.background;
+      ctx.fillRect(x0, RULER_PX, x1 - x0, h - RULER_PX);
+      ctx.fillStyle = COLORS.wave;
+      this.drawPeaks(ctx, Math.max(0, x0), Math.min(w, x1), (x) => clip[edge] + this.viewStart + (x / w) * this.span - base, h);
     }
-    if (state.markIn !== null) {
-      ctx.fillStyle = '#7CFFB2';
-      ctx.fillRect(this.timeToX(state.markIn) - 1, 0, 2, hgt);
-    }
+    ctx.fillStyle = removing ? COLORS.removed : COLORS.restored;
+    ctx.fillRect(x0, RULER_PX, x1 - x0, h - RULER_PX);
+    const label = `${removing ? '−' : '+'}${(Math.abs(delta) / heardRate(this.store.state)).toFixed(2)} s`;
+    ctx.font = '600 12px system-ui, sans-serif';
+    const width = ctx.measureText(label).width;
+    const x = clamp((x0 + x1) / 2 - width / 2, 4, w - width - 4);
+    ctx.fillStyle = COLORS.background;
+    ctx.fillRect(x - 4, RULER_PX + 4, width + 8, 18);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillText(label, x, RULER_PX + 17);
+  }
 
-    // Time ruler + playhead
-    ctx.fillStyle = '#9AA0A6';
-    ctx.font = '10px system-ui, sans-serif';
-    const step = niceStep((b - a) / 8);
-    for (let t = Math.ceil(a / step) * step; t <= b; t += step) {
-      const x = this.timeToX(t);
+  private drawRuler(ctx: CanvasRenderingContext2D): void {
+    const w = this.canvas.clientWidth;
+    const rate = heardRate(this.store.state); // the ruler shows times in the finished video
+    const from = this.viewStart / rate;
+    const seconds = this.span / rate;
+    const step = niceStep((seconds * 90) / w);
+    ctx.fillStyle = COLORS.ruler;
+    ctx.font = '11px system-ui, sans-serif';
+    for (let n = Math.ceil(from / step); n * step <= from + seconds; n++) {
+      const t = n * step;
+      const x = this.toX(t * rate);
       ctx.fillRect(x, 0, 1, 6);
-      ctx.fillText(`${t.toFixed(step < 1 ? 1 : 0)}s`, x + 3, 12);
+      const minutes = Math.floor(t / 60);
+      ctx.fillText(`${minutes}:${(t - minutes * 60).toFixed(step < 1 ? 1 : 0).padStart(step < 1 ? 4 : 2, '0')}`, x + 4, 13);
     }
-    const px = this.timeToX(this.getTime());
-    ctx.fillStyle = '#FF4D4D';
-    ctx.fillRect(px - 1, 0, 2, hgt);
   }
 }
 
 function niceStep(raw: number): number {
   const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
   return steps.find((s) => s >= raw) ?? 600;
-}
-
-function drawHatch(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number): void {
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(x, y, w, h);
-  ctx.clip();
-  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
-  ctx.lineWidth = 1;
-  for (let i = -h; i < w; i += 8) {
-    ctx.beginPath();
-    ctx.moveTo(x + i, y + h);
-    ctx.lineTo(x + i + h, y);
-    ctx.stroke();
-  }
-  ctx.restore();
 }

@@ -1,6 +1,5 @@
 // Client for the local server API.
-import type { SceneSettings } from '../shared/scene.ts';
-import { deserializeVisual, type VisualData } from '../shared/visual.ts';
+import type { ExportContent } from './engine/messages.ts';
 
 export interface ProjectInfo {
   readonly id: string;
@@ -16,6 +15,8 @@ export interface ImageInfo {
   readonly version: number;
   readonly width: number;
   readonly height: number;
+  /** Only for a background video: frames (30 per second) until it starts over. */
+  readonly frames?: number;
 }
 
 export type ImageKind = 'artwork' | 'trademark';
@@ -51,7 +52,7 @@ async function call<T>(method: string, path: string, body?: BodyInit, contentTyp
 
 async function binary(path: string): Promise<ArrayBuffer> {
   const res = await fetch(path);
-  if (!res.ok) throw new Error(`Could not load ${path} (${res.status})`);
+  if (!res.ok) throw new Error(`The local server did not return the decoded audio (${res.status}). Please import the file again.`);
   return res.arrayBuffer();
 }
 
@@ -60,14 +61,12 @@ const project = (id: string): string => `/api/projects/${encodeURIComponent(id)}
 export const api = {
   uploadAudio: (file: File): Promise<ProjectInfo> =>
     call('POST', `/api/projects?filename=${encodeURIComponent(file.name)}`, file, 'application/octet-stream'),
-  originalVisual: async (id: string): Promise<VisualData> => deserializeVisual(await binary(`${project(id)}/visual-original`)),
-  peaks: async (id: string): Promise<Uint8Array> => new Uint8Array(await binary(`${project(id)}/peaks`)),
+  originalWav: (id: string): Promise<ArrayBuffer> => binary(`${project(id)}/original.wav`),
   uploadImage: (id: string, kind: ImageKind, file: File): Promise<ProjectInfo> => call('PUT', `${project(id)}/${kind}`, file, 'application/octet-stream'),
   clearImage: (id: string, kind: ImageKind): Promise<ProjectInfo> => call('DELETE', `${project(id)}/${kind}`),
-  startExport: (id: string, scene: SceneSettings): Promise<ExportJob> => call('POST', `${project(id)}/export`, JSON.stringify({ scene }), 'application/json'),
+  startExport: (id: string, content: ExportContent): Promise<ExportJob> => call('POST', `${project(id)}/export`, JSON.stringify(content), 'application/json'),
   exportStatus: (jobId: string): Promise<ExportJob> => call('GET', `/api/exports/${encodeURIComponent(jobId)}`),
   cancelExport: (jobId: string): Promise<ExportJob> => call('DELETE', `/api/exports/${encodeURIComponent(jobId)}`),
-  originalUrl: (id: string): string => `${project(id)}/original.wav`,
   imageUrl: (id: string, kind: ImageKind, version: number): string => `${project(id)}/${kind}?v=${version}`,
   exportFileUrl: (jobId: string): string => `/api/exports/${encodeURIComponent(jobId)}/file`,
 };

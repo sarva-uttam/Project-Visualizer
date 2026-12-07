@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { OVERLAY_INSET, layoutOverlayText, trademarkRect } from '../src/shared/overlay.ts';
 import { CANVAS_HEIGHT, CANVAS_WIDTH, MAX_OVERLAY_TEXT_CHARS, parseScene } from '../src/shared/scene.ts';
-import { defaultSpeakers, parseSpeakers } from '../src/shared/speakers.ts';
 
 // Monospace stand-in: every character is 0.6 em wide.
 const measure = (text: string, size: number): number => text.length * size * 0.6;
@@ -48,27 +47,5 @@ describe('trademark placement', () => {
       expect(r.width).toBeLessThanOrEqual(CANVAS_WIDTH * 0.18 + 1e-6);
       expect(r.height).toBeLessThanOrEqual(CANVAS_HEIGHT * 0.1 + 1e-6);
     }
-  });
-});
-
-describe('speakers (labels only, no voice settings)', () => {
-  test('speakers saved with the old voice settings still load, without those settings', () => {
-    const old = [
-      { id: 'host', role: 'host', name: 'Host', broadcast: true, bypass: false },
-      { id: 'g', role: 'guest', name: 'Amara', preset: 'woman', intensity: 0.6, bypass: true },
-      { id: 'h', role: 'guest', name: 'Bilal', preset: 'robot', intensity: 'loud' },
-    ];
-    expect(parseSpeakers(old)).toEqual([
-      { id: 'host', role: 'host', name: 'Host' },
-      { id: 'g', role: 'guest', name: 'Amara' },
-      { id: 'h', role: 'guest', name: 'Bilal' },
-    ]);
-  });
-
-  test('still requires exactly one host and known roles', () => {
-    expect(parseSpeakers(defaultSpeakers())).toHaveLength(2);
-    expect(() => parseSpeakers([{ id: 'g', role: 'guest', name: 'G' }])).toThrow(/host/);
-    expect(() => parseSpeakers([...defaultSpeakers(), { id: 'x', role: 'robot' }])).toThrow(/role/);
-    expect(() => parseSpeakers('nope')).toThrow();
   });
 });

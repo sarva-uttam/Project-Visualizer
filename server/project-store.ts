@@ -1,18 +1,19 @@
 // On-disk project storage under data/projects/<id>/. Everything stays local.
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile, rename } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { loadImage } from '@napi-rs/canvas';
-import { decodeWav, mixToMono, type PcmAudio } from '../src/shared/wav.ts';
-import { buildVisualData, serializeVisual } from '../src/shared/visual.ts';
-import { detectImageType, sanitizeFilename } from '../src/shared/files.ts';
+import { IMAGE_TOO_LARGE, MAX_IMAGE_BYTES, WRONG_BACKGROUND_TYPE, audioExtension, decodeFailure, detectImageType, detectVideoType, isProtected, m4aCodec, sanitizeFilename, type VideoType } from '../src/shared/files.ts';
 import { ffmpeg, probe } from './ffmpeg.ts';
+import { readVideoDetails } from './video/background.ts';
 
 export const SAMPLE_RATE = 48000;
 const MAX_CHANNELS = 2;
 /** Audio is held in memory, so cap the length. */
 export const MAX_DURATION_SECONDS = 30 * 60;
+const ORIGINAL_WAV = 'original.wav';
+const WAV_HEADER_BYTES = 44;
 const ID_PATTERN = /^[0-9a-f-]{36}$/;
 
 export interface ProjectMeta {
@@ -33,16 +34,11 @@ export interface StoredImage {
   readonly version: number;
   readonly width: number;
   readonly height: number;
+  /** Only for a background video: frames (30 per second) until it starts over. */
+  readonly frames?: number;
 }
 
 export type ImageKind = 'artwork' | 'trademark';
-
-const ORIGINAL_VISUAL = 'visual-original.bin';
-
-interface LoadedAudio {
-  readonly audio: PcmAudio;
-  readonly mono: Float32Array;
-}
 
 export class UserError extends Error {
   readonly status: number;
@@ -54,7 +50,6 @@ export class UserError extends Error {
 
 export class ProjectStore {
   readonly root: string;
-  private readonly audio = new Map<string, LoadedAudio>();
   private readonly queues = new Map<string, Promise<unknown>>();
 
   constructor(dataDir: string) {
@@ -66,43 +61,36 @@ export class ProjectStore {
     return join(this.root, id);
   }
 
-  async create(filename: string, mp3: Uint8Array): Promise<ProjectMeta> {
+  async create(filename: string, bytes: Uint8Array): Promise<ProjectMeta> {
     const id = randomUUID();
     const dir = this.dir(id);
     await mkdir(join(dir, 'exports'), { recursive: true });
     try {
-      const source = join(dir, 'source.mp3');
-      await writeFile(source, mp3);
+      const source = join(dir, `source.${audioExtension(filename)}`);
+      await writeFile(source, bytes);
       const info = await probe(source).catch(() => null);
       const stream = info?.streams.find((s) => s.codec_type === 'audio');
-      if (!stream) throw new UserError('This file does not contain readable audio. Please choose an MP3.');
+      const codec = m4aCodec(bytes);
+      const failure = (): UserError => new UserError(decodeFailure(filename, codec, 'the local server'));
+      if (!stream || isProtected(codec)) throw failure();
       const probedDuration = Number(info?.format.duration ?? stream.duration ?? 0);
       if (probedDuration > MAX_DURATION_SECONDS) {
         throw new UserError(`This recording is ${Math.round(probedDuration / 60)} minutes long. The limit is ${MAX_DURATION_SECONDS / 60} minutes; please trim it first.`);
       }
       const channels = Math.min(MAX_CHANNELS, Math.max(1, stream.channels ?? 1));
-      const wav = join(dir, 'original.wav');
-      await ffmpeg(['-y', '-i', source, '-vn', '-ar', String(SAMPLE_RATE), '-ac', String(channels), '-c:a', 'pcm_s16le', wav]);
-      const loaded = await this.loadAudio(id);
-      await writeAtomic(join(dir, ORIGINAL_VISUAL), serializeVisual(buildVisualData(loaded.mono, SAMPLE_RATE)));
-      const duration = loaded.audio.channels[0].length / SAMPLE_RATE;
+      const wav = join(dir, ORIGINAL_WAV);
+      await ffmpeg(['-y', '-i', source, '-map', '0:a:0', '-ar', String(SAMPLE_RATE), '-ac', String(channels), '-c:a', 'pcm_s16le', '-bitexact', wav]).catch(() => {
+        throw failure();
+      });
+      // -bitexact writes a plain 44-byte header, so the size gives the exact length.
+      const duration = ((await stat(wav)).size - WAV_HEADER_BYTES) / (2 * channels * SAMPLE_RATE);
       if (duration < 0.5) throw new UserError('The recording is too short (under half a second).');
-      const meta: ProjectMeta = {
-        id,
-        filename: sanitizeFilename(filename),
-        duration,
-        sampleRate: SAMPLE_RATE,
-        channels,
-        artwork: null,
-        trademark: null,
-      };
+      const meta: ProjectMeta = { id, filename: sanitizeFilename(filename), duration, sampleRate: SAMPLE_RATE, channels, artwork: null, trademark: null };
       await this.writeMeta(meta);
       return meta;
     } catch (err) {
-      this.audio.delete(id);
       await rm(dir, { recursive: true, force: true });
-      if (err instanceof UserError) throw err;
-      throw new UserError(`Could not decode this MP3: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
     }
   }
 
@@ -116,32 +104,9 @@ export class ProjectStore {
     await writeAtomic(join(this.dir(meta.id), 'meta.json'), JSON.stringify(meta, null, 2));
   }
 
-  private async loadAudio(id: string): Promise<LoadedAudio> {
-    const hit = this.audio.get(id);
-    if (hit) return hit;
-    const audio = decodeWav(await readFile(join(this.dir(id), 'original.wav')));
-    const loaded = { audio, mono: mixToMono(audio.channels) };
-    this.audio.clear(); // keep only one project's audio in memory
-    this.audio.set(id, loaded);
-    return loaded;
-  }
-
-  /** Overview peaks for the timeline: one byte (0–255) per 10 ms. */
-  async peaks(id: string): Promise<Uint8Array> {
-    const { mono } = await this.loadAudio(id);
-    const bin = SAMPLE_RATE / 100;
-    const out = new Uint8Array(Math.ceil(mono.length / bin));
-    for (let k = 0; k < out.length; k++) {
-      let peak = 0;
-      for (let i = k * bin; i < Math.min(mono.length, (k + 1) * bin); i++) peak = Math.max(peak, Math.abs(mono[i]));
-      out[k] = Math.min(255, Math.round(peak * 255));
-    }
-    return out;
-  }
-
   /**
-   * Runs every change to a project's meta.json one at a time, so a render and
-   * an artwork upload can never overwrite each other's fields.
+   * Runs every change to a project's meta.json one at a time, so two image
+   * uploads can never overwrite each other's fields.
    */
   private serialize<T>(id: string, task: () => Promise<T>): Promise<T> {
     const previous = this.queues.get(id) ?? Promise.resolve();
@@ -150,35 +115,51 @@ export class ProjectStore {
     return next;
   }
 
-  /** Waveform data for the imported audio, built at import. */
-  originalVisualFile(id: string): string {
-    const file = join(this.dir(id), ORIGINAL_VISUAL);
-    if (!existsSync(file)) throw new UserError('Waveform data for the original audio is missing. Please import the MP3 again.', 404);
-    return file;
+  /** The decoded recording. Edits are applied to it at export; the file itself never changes. */
+  originalWav(id: string): string {
+    const wav = join(this.dir(id), ORIGINAL_WAV);
+    if (!existsSync(wav)) throw new UserError('The decoded audio is missing. Please import the recording again.', 404);
+    return wav;
   }
 
-  /** The decoded audio and its waveform data: what plays in the editor and goes into the MP4. */
-  originalFiles(id: string): { wav: string; visual: string } {
-    const wav = join(this.dir(id), 'original.wav');
-    if (!existsSync(wav)) throw new UserError('The decoded audio is missing. Please import the MP3 again.', 404);
-    return { wav, visual: this.originalVisualFile(id) };
-  }
-
-  /** Stores (or replaces) the artwork or trademark image. The bytes are kept as uploaded, so PNG/WebP transparency survives. */
+  /** Stores (or replaces) the background photo or video, or the trademark. The bytes are kept as uploaded, so PNG/WebP transparency survives. */
   async setImage(id: string, kind: ImageKind, bytes: Uint8Array): Promise<ProjectMeta> {
     await this.meta(id);
+    const videoType = kind === 'artwork' ? detectVideoType(bytes) : null;
+    if (videoType) return this.setVideo(id, videoType, bytes);
     const type = detectImageType(bytes);
-    if (!type) throw new UserError(`${label(kind)} must be a JPG, PNG or WebP image.`);
+    if (!type) throw new UserError(kind === 'artwork' ? WRONG_BACKGROUND_TYPE : 'The trademark must be a JPG, PNG or WebP image.');
+    if (bytes.length > MAX_IMAGE_BYTES) throw new UserError(IMAGE_TOO_LARGE, 413);
     const image = await loadImage(Buffer.from(bytes)).catch(() => null);
     if (!image || image.width < 1 || image.height < 1) throw new UserError('This image could not be read. Try exporting it again as JPG or PNG.');
+    return this.keep(id, kind, type, { width: image.width, height: image.height }, (file) => writeAtomic(file, bytes));
+  }
+
+  private async setVideo(id: string, type: VideoType, bytes: Uint8Array): Promise<ProjectMeta> {
+    const upload = join(this.dir(id), `upload-${randomUUID()}.${type}`);
+    try {
+      await writeFile(upload, bytes);
+      const details = await readVideoDetails(upload).catch((err: unknown) => {
+        throw new UserError(err instanceof Error ? err.message : String(err));
+      });
+      const picture = await ffmpeg(['-i', upload, '-map', '0:V:0', '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1']).catch(() => null);
+      if (!picture?.stdout.length) throw new UserError('The local server cannot decode this video. Convert it to an H.264 MP4 or a VP9 WebM.');
+      return await this.keep(id, 'artwork', type, details, (file) => rename(upload, file));
+    } finally {
+      await rm(upload, { force: true });
+    }
+  }
+
+  /** Puts a checked file in place (`place` writes it) and removes the one it replaces. */
+  private keep(id: string, kind: ImageKind, type: string, details: Omit<StoredImage, 'file' | 'version'>, place: (file: string) => Promise<void>): Promise<ProjectMeta> {
     return this.serialize(id, async () => {
       const meta = await this.meta(id);
       const dir = this.dir(id);
       const previous = meta[kind] ?? null;
       const version = (previous?.version ?? 0) + 1;
       const file = `${kind}-${version}.${type}`;
-      await writeAtomic(join(dir, file), bytes);
-      const next: ProjectMeta = { ...meta, [kind]: { file, version, width: image.width, height: image.height } };
+      await place(join(dir, file));
+      const next: ProjectMeta = { ...meta, [kind]: { file, version, ...details } };
       await this.writeMeta(next);
       if (previous) await rm(join(dir, previous.file), { force: true });
       return next;
@@ -195,18 +176,6 @@ export class ProjectStore {
       return next;
     });
   }
-
-  setArtwork(id: string, bytes: Uint8Array): Promise<ProjectMeta> {
-    return this.setImage(id, 'artwork', bytes);
-  }
-
-  clearArtwork(id: string): Promise<ProjectMeta> {
-    return this.clearImage(id, 'artwork');
-  }
-}
-
-function label(kind: ImageKind): string {
-  return kind === 'artwork' ? 'Artwork' : 'The trademark image';
 }
 
 /** Writes to a uniquely named temp file, then renames, so readers never see a half-written file. */

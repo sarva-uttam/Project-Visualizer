@@ -1,14 +1,16 @@
 import { describe, expect, test } from 'vitest';
 import { createCanvas } from '@napi-rs/canvas';
 import { CANVAS_HEIGHT, CANVAS_WIDTH, DEFAULT_SCENE, artworkRect, parseScene, waveformGeometry, type SceneSettings } from '../src/shared/scene.ts';
-import { buildVisualData, deserializeVisual, envelopeAt, serializeVisual, type VisualData } from '../src/shared/visual.ts';
-import { composeFrame, drawBase, waveformBars, type DrawContext, type ImageLike } from '../src/shared/draw.ts';
+import { analyseTrack } from '../src/shared/track.ts';
+import { composeFrame, drawBase, vignetteTop, type DrawContext, type ImageLike } from '../src/shared/draw.ts';
+import { trademarkRect } from '../src/shared/overlay.ts';
+import { toPcm, voice } from './voice.ts';
 import { registerOverlayFont } from '../server/fonts.ts';
 
 describe('scene layout', () => {
-  test('default timeline spans 90% of the width, centred, one third up from the bottom', () => {
+  test('the waves span 96% of the width by default, centred, one third up from the bottom', () => {
     const g = waveformGeometry(DEFAULT_SCENE.waveform);
-    expect(g.x1 - g.x0).toBeCloseTo(CANVAS_WIDTH * 0.9, 6);
+    expect(g.x1 - g.x0).toBeCloseTo(CANVAS_WIDTH * 0.96, 6);
     expect((g.x0 + g.x1) / 2).toBeCloseTo(CANVAS_WIDTH / 2, 6);
     expect(g.y).toBeCloseTo(CANVAS_HEIGHT * (2 / 3), 6);
   });
@@ -39,40 +41,17 @@ describe('scene layout', () => {
     expect(s.waveform.color).toBe(DEFAULT_SCENE.waveform.color);
     expect(s.waveform.widthFraction).toBe(0.3);
     expect(parseScene(null)).toEqual(DEFAULT_SCENE);
-    // Projects saved with the old one-third default move to the new timeline width.
-    expect(parseScene({ waveform: { widthFraction: 1 / 3 } }).waveform.widthFraction).toBe(0.9);
-  });
-});
-
-describe('visual data', () => {
-  const sr = 48000;
-  const signalA = new Float32Array(sr * 3).map((_v, i) => (i < sr || i >= 2 * sr ? 0.2 * Math.sin((2 * Math.PI * 150 * i) / sr) : 0));
-  const visualA = buildVisualData(signalA, sr);
-
-  test('loudness envelope reacts at speech onset within one 30 fps frame and is 0 in silence', () => {
-    expect(envelopeAt(visualA, 2.0 + 1 / 30)).toBeGreaterThan(0.3);
-    expect(envelopeAt(visualA, 1.8)).toBe(0);
-  });
-
-  test('serialises losslessly and rejects corrupt data', () => {
-    const round = deserializeVisual(serializeVisual(visualA));
-    expect(round.duration).toBe(visualA.duration);
-    expect(round.env).toEqual(visualA.env);
-    expect(round.pcm).toEqual(visualA.pcm);
-    expect(round.reference).toBeCloseTo(visualA.reference, 6);
-    expect(() => deserializeVisual(new Uint8Array(10))).toThrow();
-    expect(() => deserializeVisual(serializeVisual(visualA).slice(0, 100))).toThrow();
+    expect(parseScene({ background: 'artwork' }).background).toBe('artwork');
+    expect(parseScene({ background: 'pink' }).background).toBe('black');
   });
 });
 
 describe('frame drawing', () => {
   registerOverlayFont();
-  const sr = 48000;
-  const speech = new Float32Array(sr * 2).map((_v, i) => 0.3 * Math.sin((2 * Math.PI * 140 * i) / sr) * (1 + 0.5 * Math.sin((2 * Math.PI * 9 * i) / sr)));
-  const visual: VisualData = buildVisualData(speech, sr);
-  const render = (scene: SceneSettings, t: number, trademark: unknown = null): Uint8ClampedArray => {
+  const visual = analyseTrack(toPcm(voice(140, 0.3, 2)));
+  const render = (scene: SceneSettings, t: number, trademark: unknown = null, artwork: unknown = null): Uint8ClampedArray => {
     const base = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
-    drawBase(base.getContext('2d') as unknown as DrawContext<ImageLike>, scene, null, trademark as unknown as ImageLike | null);
+    drawBase(base.getContext('2d') as unknown as DrawContext<ImageLike>, scene, artwork as ImageLike | null, trademark as ImageLike | null);
     const frame = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
     const ctx = frame.getContext('2d');
     composeFrame(ctx as unknown as DrawContext<unknown>, base as unknown, scene, visual, t);
@@ -89,15 +68,40 @@ describe('frame drawing', () => {
     expect(px(data, CANVAS_WIDTH / 2, y - 200)).toEqual([0, 0, 0]);
   });
 
-  test('outside the moving timeline the line is straight', () => {
-    const bars = waveformBars(scene, visual, 1.5);
-    expect(Math.max(...bars.map((b) => b.value))).toBeGreaterThan(0.3);
-    const data = render(scene, 1.5);
+  test('the waves swing in the middle and settle into the straight line at the sides', () => {
     const g = waveformGeometry(scene.waveform);
-    for (const x of [10, Math.floor(g.x0) - 12, Math.ceil(g.x1) + 12, CANVAS_WIDTH - 10]) {
-      expect(px(data, x, y)).toEqual([255, 255, 255]);
-      expect(Math.max(...px(data, x, y - 12))).toBeLessThan(20); // only the faint glow, no displacement
-    }
+    const data = render(scene, 1.5);
+    const swing = (x0: number, x1: number): number => {
+      let far = 0;
+      for (let x = x0; x < x1; x++) for (let d = 8; d <= g.amplitude; d++) if (Math.max(px(data, x, y - d)[0], px(data, x, y + d)[0]) > 100) far = Math.max(far, d);
+      return far;
+    };
+    expect(swing(300, 780)).toBeGreaterThan(40);
+    expect(swing(0, 40)).toBe(0);
+    expect(swing(1040, 1080)).toBe(0);
+    expect(swing(300, 780)).toBeLessThanOrEqual(g.amplitude);
+  });
+
+  test('green screen: dark green at the bottom, plain from the waves up, and even everywhere with the vignette off', () => {
+    const green: SceneSettings = { ...DEFAULT_SCENE, background: 'green' };
+    const g = waveformGeometry(green.waveform);
+    const on = render(green, 0);
+    expect(px(on, 540, CANVAS_HEIGHT - 2)[1]).toBeLessThan(110);
+    expect(vignetteTop(green)).toBeGreaterThan(g.y + g.amplitude);
+    expect(px(on, 540, Math.floor(vignetteTop(green)) - 2)).toEqual([0, 177, 64]);
+    const off = render({ ...green, vignette: 0 }, 0);
+    for (const yy of [2, 900, 1500, CANVAS_HEIGHT - 2]) expect(px(off, 540, yy)).toEqual([0, 177, 64]);
+    expect(trademarkRect(400, 200).y).toBeGreaterThan(g.y + g.amplitude);
+  });
+
+  test('artwork only shows when it is the chosen background', () => {
+    const art = createCanvas(108, 192);
+    const a = art.getContext('2d');
+    a.fillStyle = '#3366AA';
+    a.fillRect(0, 0, 108, 192);
+    expect(px(render({ ...scene, background: 'artwork' }, 0, null, art), 540, 300)).toEqual([51, 102, 170]);
+    expect(px(render({ ...scene, background: 'green' }, 0, null, art), 540, 300)).toEqual([0, 177, 64]);
+    expect(px(render({ ...scene, background: 'artwork' }, 0), 540, 300)).toEqual([0, 0, 0]);
   });
 
   test('text sits at the top left and a trademark at the bottom right, both inside the canvas', () => {

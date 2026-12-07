@@ -1,16 +1,13 @@
 // Inspects an exported MP4 and checks it against the requirements:
 // 1080x1920, H.264 (yuv420p), AAC, 30 fps, durations, stream start times,
-// a flat waveform during silence, and audio/video sync (new peaks appear at
-// the right end of the scrolling timeline on the same frame the exported
-// audio starts sounding), and that the line runs edge to edge across the frame.
-// Motion is measured in the newest part of the timeline only, because older
-// speech stays visible as history while it scrolls to the left.
+// flat waves during silence, audio/video sync (the waves rise on the frame the
+// exported audio starts sounding), and that the line runs edge to edge.
 //
 // Usage: node scripts/verify-export.ts <file.mp4> [fixture.json]
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { ffmpeg, probe } from '../server/ffmpeg.ts';
-import { CANVAS_HEIGHT, CANVAS_WIDTH, DEFAULT_SCENE, FPS, TIMELINE_PX_PER_SECOND, waveformGeometry, type WaveformStyle } from '../src/shared/scene.ts';
+import { CANVAS_HEIGHT, CANVAS_WIDTH, DEFAULT_SCENE, FPS, waveformGeometry, type WaveformStyle } from '../src/shared/scene.ts';
 
 export interface Check {
   readonly name: string;
@@ -36,8 +33,8 @@ const SYNC_TOLERANCE_FRAMES = 2;
 /** The line must be this much brighter than the background just above it, at both edges. */
 const EDGE_CONTRAST = 60;
 const EDGE_PROBE_PX = 4;
-/** Seconds of the newest audio (at the right end of the timeline) inspected for motion. */
-const RECENT_SECONDS = 0.4;
+/** Time the waves may take to settle after speech ends. */
+const SETTLE_SECONDS = 1;
 
 interface Band {
   readonly x: number;
@@ -51,9 +48,7 @@ function waveformBand(style: WaveformStyle): Band {
   const pad = style.thickness * 4 + 4;
   const y = Math.max(0, Math.floor(g.y - g.amplitude - pad));
   const h = Math.min(CANVAS_HEIGHT - y, Math.ceil(2 * (g.amplitude + pad)));
-  const x = Math.max(0, Math.floor(g.x1 - RECENT_SECONDS * TIMELINE_PX_PER_SECOND));
-  const w = Math.min(CANVAS_WIDTH - x, Math.ceil(g.x1 - x + pad));
-  return { x: x - (x % 2), y: y - (y % 2), w: w - (w % 2), h: h - (h % 2) };
+  return { x: 0, y: y - (y % 2), w: CANVAS_WIDTH, h: h - (h % 2) };
 }
 
 /** Vertical extent (px) of pixels that differ from the reference frame. */
@@ -136,8 +131,7 @@ export async function verifyExport(file: string, opts: VerifyOptions): Promise<{
   const extents = frames.map((f) => motionExtent(f, reference, band));
 
   for (const [a, b] of opts.silences) {
-    // Allow the release (~0.6 s) plus the inspected strip to fill with silent audio.
-    const from = Math.min(Math.ceil((a + 0.7 + RECENT_SECONDS) * FPS), Math.floor(b * FPS) - 1);
+    const from = Math.min(Math.ceil((a + SETTLE_SECONDS) * FPS), Math.floor(b * FPS) - 1);
     const to = Math.floor(b * FPS) - 1;
     const worst = Math.max(0, ...extents.slice(from, to + 1));
     add(`waveform flat during silence ${a.toFixed(2)}–${b.toFixed(2)} s`, worst <= FLAT_PX, `max movement ${worst}px over frames ${from}–${to}`);
