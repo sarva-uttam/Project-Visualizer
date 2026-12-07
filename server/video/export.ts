@@ -1,15 +1,21 @@
-// MP4 export: draws every frame with the shared drawing code on a Skia canvas
-// and streams raw RGBA frames into FFmpeg (libx264 + AAC).
+// MP4 export: renders the edited audio (and radio effect), draws every frame
+// with the shared drawing code on a Skia canvas and streams raw RGBA frames
+// into FFmpeg (libx264 + AAC).
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
-import { readFile, rename, rm } from 'node:fs/promises';
-import { createCanvas, loadImage, type Image } from '@napi-rs/canvas';
+import { copyFile, link, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { ImageData, createCanvas, loadImage, type Image, type SKRSContext2D } from '@napi-rs/canvas';
 import { CANVAS_HEIGHT, CANVAS_WIDTH, FPS, type SceneSettings } from '../../src/shared/scene.ts';
 import { composeFrame, drawBase, type DrawContext } from '../../src/shared/draw.ts';
-import { deserializeVisual } from '../../src/shared/visual.ts';
+import type { ClipRange } from '../../src/shared/edits.ts';
+import type { RadioSettings } from '../../src/shared/radio.ts';
+import type { SpeedSettings } from '../../src/shared/speed.ts';
+import { analyseTrack, trackSteps } from '../../src/shared/track.ts';
+import { decodeWav, encodeWav } from '../../src/shared/wav.ts';
 import { FFMPEG_PATH } from '../ffmpeg.ts';
 import { registerOverlayFont } from '../fonts.ts';
+import { backgroundFrames, planBackground } from './background.ts';
 
 export type ExportStatus = 'running' | 'encoding' | 'done' | 'failed' | 'cancelled';
 
@@ -25,11 +31,17 @@ export interface ExportJobView {
 
 export interface ExportRequest {
   readonly projectId: string;
-  readonly audioFile: string;
-  readonly visualFile: string;
+  /** The decoded recording; it is only read. */
+  readonly sourceFile: string;
+  readonly clips: readonly ClipRange[];
+  readonly radio: RadioSettings;
+  readonly speed: SpeedSettings;
   readonly artworkFile: string | null;
+  /** Background video, shown instead of the artwork image. Its own sound is never used. */
+  readonly videoFile?: string | null;
   readonly trademarkFile?: string | null;
   readonly scene: SceneSettings;
+  /** Length of the finished audio (edited, at its new speed), in seconds. */
   readonly duration: number;
   readonly outFile: string;
   readonly downloadName: string;
@@ -55,6 +67,8 @@ export function ffmpegExportArgs(audioFile: string, duration: number, outFile: s
     '-i', audioFile,
     '-map', '0:v:0', '-map', '1:a:0',
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-r', String(FPS),
+    // HD colour, and labelled as such, so players show the same colours as the preview.
+    '-vf', 'scale=out_color_matrix=bt709:out_range=tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
     '-c:a', 'aac', '-b:a', '192k', '-ar', '48000',
     '-t', duration.toFixed(6),
     '-movflags', '+faststart',
@@ -116,8 +130,17 @@ export class ExportManager {
 
   private async run(job: Job): Promise<void> {
     const tmp = `${job.request.outFile}.part.mp4`;
+    const audioFile = `${job.request.outFile}.part.wav`;
+    const videoCopy = `${job.request.outFile}.part.background`;
+    let background: BackgroundVideo | null = null;
     try {
-      await this.encode(job, tmp);
+      const { videoFile, scene } = job.request;
+      if (videoFile && scene.background === 'artwork') {
+        // Keeps the file available if the background is replaced while this export runs.
+        await link(videoFile, videoCopy).catch(() => copyFile(videoFile, videoCopy));
+        background = await openBackground(videoCopy, scene);
+      }
+      await this.encode(job, tmp, audioFile, background);
       if (job.cancelled) throw new Error('cancelled');
       await rename(tmp, job.request.outFile);
       job.view = { ...job.view, status: 'done', framesDone: job.view.totalFrames };
@@ -127,23 +150,37 @@ export class ExportManager {
         ? { ...job.view, status: 'cancelled' }
         : { ...job.view, status: 'failed', error: err instanceof Error ? err.message : String(err) };
     } finally {
+      await background?.close();
+      await rm(audioFile, { force: true });
+      await rm(videoCopy, { force: true });
       job.child = null;
     }
   }
 
-  private async encode(job: Job, tmp: string): Promise<void> {
+  private async encode(job: Job, tmp: string, audioFile: string, background: BackgroundVideo | null): Promise<void> {
     const { request } = job;
-    const visual = deserializeVisual(await readFile(request.visualFile));
+    // Images first: they may be replaced while the audio is being prepared.
     const artwork: Image | null = request.artworkFile ? await loadImage(await readFile(request.artworkFile)) : null;
     const trademark: Image | null = request.trademarkFile ? await loadImage(await readFile(request.trademarkFile)) : null;
+    const steps = trackSteps(decodeWav(await readFile(request.sourceFile)), request.clips, request.radio, request.speed);
+    let step = steps.next();
+    while (!step.done) {
+      await new Promise((resolve) => setImmediate(resolve)); // answer status and cancel requests
+      if (job.cancelled) return;
+      step = steps.next();
+    }
+    const audio = step.value;
+    await writeFile(audioFile, encodeWav(audio));
+    const visual = analyseTrack(audio);
     registerOverlayFont();
+    if (job.cancelled) return;
     const base = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
-    drawBase(base.getContext('2d') as unknown as DrawContext<Image>, request.scene, artwork, trademark);
+    drawBase(base.getContext('2d') as unknown as DrawContext<Image>, request.scene, artwork, trademark, background !== null);
     const frame = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
     const frameCtx = frame.getContext('2d');
     const ctx = frameCtx as unknown as DrawContext<unknown>;
 
-    const child: EncoderProcess = spawn(FFMPEG_PATH, ffmpegExportArgs(request.audioFile, request.duration, tmp), {
+    const child: EncoderProcess = spawn(FFMPEG_PATH, ffmpegExportArgs(audioFile, request.duration, tmp), {
       stdio: ['pipe', 'ignore', 'pipe'],
     });
     job.child = child;
@@ -166,7 +203,8 @@ export class ExportManager {
     try {
       for (let n = 0; n < job.view.totalFrames; n++) {
         if (job.cancelled || child.exitCode !== null || spawnError) break;
-        composeFrame(ctx, base, request.scene, visual, n / FPS);
+        await background?.advance();
+        composeFrame(ctx, base, request.scene, visual, n / FPS, background && (() => background.draw(frameCtx)));
         const pixels = frameCtx.getImageData(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT).data;
         if (!child.stdin.write(Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength))) {
           await waitForDrain(child);
@@ -188,6 +226,28 @@ export class ExportManager {
       throw new Error(`FFmpeg failed while encoding the MP4 (exit code ${code}): ${detail}`);
     }
   }
+}
+
+interface BackgroundVideo {
+  /** Loads the picture for the next output frame. */
+  advance(): Promise<void>;
+  draw(ctx: SKRSContext2D): void;
+  close(): Promise<void>;
+}
+
+async function openBackground(file: string, scene: SceneSettings): Promise<BackgroundVideo> {
+  const plan = await planBackground(file, scene.framing);
+  const frames = backgroundFrames(file, plan);
+  const picture = createCanvas(plan.width, plan.height);
+  const { x, y, width, height } = plan.target;
+  return {
+    advance: async () => {
+      const { value } = await frames.next();
+      if (value) picture.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(value.buffer, value.byteOffset, value.byteLength), plan.width, plan.height), 0, 0);
+    },
+    draw: (ctx) => ctx.drawImage(picture, x, y, width, height),
+    close: async () => void (await frames.return()),
+  };
 }
 
 function waitForDrain(child: EncoderProcess): Promise<void> {

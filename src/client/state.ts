@@ -1,28 +1,37 @@
 // Application state with immutable updates and simple subscriptions.
-import type { Segment } from '../shared/segments.ts';
-import { defaultSpeakers, type Speaker } from '../shared/speakers.ts';
+import { newHistory, type EditHistory } from '../shared/edits.ts';
+import { DEFAULT_RADIO, type RadioSettings } from '../shared/radio.ts';
 import { DEFAULT_SCENE, type SceneSettings } from '../shared/scene.ts';
+import { DEFAULT_SPEED, type SpeedSettings } from '../shared/speed.ts';
 import type { ProjectInfo } from './api.ts';
+
+const DEFAULT_SAMPLE_RATE = 48000;
+
+/** A stretch of the edited timeline, in samples. Positions on it do not depend on the speed. */
+export interface Selection {
+  readonly start: number;
+  readonly end: number;
+}
 
 export interface AppState {
   readonly project: ProjectInfo | null;
-  readonly speakers: readonly Speaker[];
-  readonly segments: readonly Segment[];
+  readonly edits: EditHistory;
+  readonly selection: Selection | null;
   readonly scene: SceneSettings;
-  readonly selectedId: string | null;
-  /** Speaker that newly marked turns are assigned to (null = unassigned). */
-  readonly markSpeakerId: string | null;
-  readonly markIn: number | null;
+  readonly radio: RadioSettings;
+  readonly speed: SpeedSettings;
 }
+
+/** Samples of the edited timeline that go by in one second of the finished video. */
+export const heardRate = (s: AppState): number => (s.project?.sampleRate ?? DEFAULT_SAMPLE_RATE) * s.speed.rate;
 
 export const initialState: AppState = {
   project: null,
-  speakers: defaultSpeakers(),
-  segments: [],
+  edits: newHistory([]),
+  selection: null,
   scene: DEFAULT_SCENE,
-  selectedId: null,
-  markSpeakerId: 'host',
-  markIn: null,
+  radio: DEFAULT_RADIO,
+  speed: DEFAULT_SPEED,
 };
 
 type Listener = (state: AppState, previous: AppState) => void;
@@ -50,21 +59,4 @@ export class Store {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
-}
-
-const GUEST_COLORS = ['#4FC3F7', '#BA68C8', '#81C784', '#FF8A65', '#F06292', '#9575CD'];
-export const HOST_COLOR = '#F5A524';
-export const UNASSIGNED_COLOR = '#8A8F98';
-
-export function speakerColor(speakers: readonly Speaker[], speakerId: string | null): string {
-  if (speakerId === null) return UNASSIGNED_COLOR;
-  if (speakerId === 'host') return HOST_COLOR;
-  const guests = speakers.filter((s) => s.role === 'guest');
-  const index = guests.findIndex((s) => s.id === speakerId);
-  return index < 0 ? UNASSIGNED_COLOR : GUEST_COLORS[index % GUEST_COLORS.length];
-}
-
-export function speakerName(speakers: readonly Speaker[], speakerId: string | null): string {
-  if (speakerId === null) return 'Unassigned';
-  return speakers.find((s) => s.id === speakerId)?.name || 'Unknown';
 }

@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { encodeWav16 } from '../src/shared/wav.ts';
+import { encodeWav, pcmFromFloat } from '../src/shared/wav.ts';
 import { ffmpeg } from '../server/ffmpeg.ts';
 
 const SAMPLE_RATE = 48000;
@@ -182,7 +182,7 @@ export function synthesizeConversation(): Float32Array {
 export async function writeFixture(outDir: string): Promise<string> {
   mkdirSync(outDir, { recursive: true });
   const tmpWav = join(tmpdir(), `fixture-${process.pid}-${Date.now()}.wav`);
-  writeFileSync(tmpWav, encodeWav16({ sampleRate: SAMPLE_RATE, channels: [synthesizeConversation()] }));
+  writeFileSync(tmpWav, encodeWav(pcmFromFloat([synthesizeConversation()], SAMPLE_RATE)));
   const mp3 = join(outDir, 'conversation.mp3');
   try {
     await ffmpeg(['-y', '-i', tmpWav, '-c:a', 'libmp3lame', '-b:a', '128k', mp3]);

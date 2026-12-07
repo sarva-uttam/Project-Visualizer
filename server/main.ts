@@ -7,10 +7,13 @@ import { pipeline } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { ProjectStore, UserError, type ImageKind, type ProjectMeta, type StoredImage } from './project-store.ts';
 import { ExportManager } from './video/export.ts';
+import { editedLength, parseClips, type ClipRange } from '../src/shared/edits.ts';
+import { MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, baseName, exportFileName, isAudioName, wrongAudioType } from '../src/shared/files.ts';
+import { parseRadio } from '../src/shared/radio.ts';
 import { parseScene } from '../src/shared/scene.ts';
+import { lengthAtSpeed, parseSpeed } from '../src/shared/speed.ts';
 
 export const MAX_AUDIO_BYTES = Number(process.env.CV_MAX_AUDIO_BYTES ?? 500 * 1024 * 1024);
-const MAX_IMAGE_BYTES = 40 * 1024 * 1024;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const CLIENT_HEADER = 'x-cv-client';
 const ALLOWED_HOSTS = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
@@ -25,6 +28,7 @@ const MIME: Record<string, string> = {
   '.webp': 'image/webp',
   '.wav': 'audio/wav',
   '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
   '.bin': 'application/octet-stream',
 };
 
@@ -133,6 +137,14 @@ function streamFile(source: ReadStream, res: ServerResponse): void {
   });
 }
 
+function readClips(input: unknown, sourceLength: number): ClipRange[] {
+  try {
+    return parseClips(input, sourceLength);
+  } catch (err) {
+    throw new UserError(err instanceof Error ? err.message : String(err));
+  }
+}
+
 function publicMeta(meta: ProjectMeta): Record<string, unknown> {
   return {
     id: meta.id,
@@ -146,7 +158,7 @@ function publicMeta(meta: ProjectMeta): Record<string, unknown> {
 }
 
 function publicImage(image: StoredImage | null): Record<string, number> | null {
-  return image ? { version: image.version, width: image.width, height: image.height } : null;
+  return image ? { version: image.version, width: image.width, height: image.height, ...(image.frames ? { frames: image.frames } : {}) } : null;
 }
 
 export function createApp(options: AppOptions): Server {
@@ -155,8 +167,8 @@ export function createApp(options: AppOptions): Server {
 
   const routes: Route[] = [
     route('POST', '/api/projects', async (req, res, _p, url) => {
-      const filename = url.searchParams.get('filename') ?? 'audio.mp3';
-      if (!/\.mp3$/i.test(filename)) throw new UserError('Please choose an MP3 file (.mp3).');
+      const filename = url.searchParams.get('filename') ?? '';
+      if (!isAudioName(filename)) throw new UserError(wrongAudioType(filename));
       const body = await readBody(req, MAX_AUDIO_BYTES);
       if (body.length === 0) throw new UserError('The uploaded file is empty.');
       sendJson(res, 201, publicMeta(await store.create(filename, body)));
@@ -165,38 +177,31 @@ export function createApp(options: AppOptions): Server {
       sendJson(res, 200, publicMeta(await store.meta(p.id)));
     }),
     route('GET', '/api/projects/:id/original.wav', async (req, res, p) => {
-      await store.meta(p.id);
-      sendFile(req, res, join(store.dir(p.id), 'original.wav'));
-    }),
-    route('GET', '/api/projects/:id/peaks', async (_req, res, p) => {
-      await store.meta(p.id);
-      const peaks = await store.peaks(p.id);
-      res.writeHead(200, { 'content-type': 'application/octet-stream', 'cache-control': 'no-cache' });
-      res.end(Buffer.from(peaks));
-    }),
-    route('GET', '/api/projects/:id/visual-original', async (req, res, p) => {
-      await store.meta(p.id);
-      sendFile(req, res, store.originalVisualFile(p.id));
+      sendFile(req, res, store.originalWav(p.id));
     }),
     ...(['artwork', 'trademark'] as const).flatMap((kind) => imageRoutes(kind)),
     route('POST', '/api/projects/:id/export', async (req, res, p) => {
       const meta = await store.meta(p.id);
       const body = await readJson(req);
-      // The MP4 always carries the imported audio, unchanged, and the waveform built from it.
-      const files = store.originalFiles(p.id);
-      const jobBase = meta.filename.replace(/\.mp3$/i, '') || 'conversation';
-      const outFile = join(store.dir(p.id), 'exports', `${jobBase}-${Date.now()}.mp4`);
+      const sourceFile = store.originalWav(p.id);
+      const outFile = join(store.dir(p.id), 'exports', `${baseName(meta.filename)}-${Date.now()}.mp4`);
+      const clips = readClips(body.clips, Math.round(meta.duration * meta.sampleRate));
+      const speed = parseSpeed(body.speed);
+      const background = meta.artwork ? join(store.dir(p.id), meta.artwork.file) : null;
       try {
         const job = exports.start({
           projectId: p.id,
-          audioFile: files.wav,
-          visualFile: files.visual,
-          artworkFile: meta.artwork ? join(store.dir(p.id), meta.artwork.file) : null,
+          sourceFile,
+          clips,
+          radio: parseRadio(body.radio),
+          speed,
+          artworkFile: meta.artwork?.frames ? null : background,
+          videoFile: meta.artwork?.frames ? background : null,
           trademarkFile: meta.trademark ? join(store.dir(p.id), meta.trademark.file) : null,
           scene: parseScene(body.scene),
-          duration: meta.duration,
+          duration: lengthAtSpeed(editedLength(clips), speed.rate) / meta.sampleRate,
           outFile,
-          downloadName: `${jobBase}-portrait.mp4`,
+          downloadName: exportFileName(meta.filename),
         });
         sendJson(res, 202, job);
       } catch (err) {
@@ -225,7 +230,7 @@ export function createApp(options: AppOptions): Server {
     return [
       route('PUT', `/api/projects/:id/${kind}`, async (req, res, p) => {
         await store.meta(p.id);
-        const body = await readBody(req, MAX_IMAGE_BYTES);
+        const body = await readBody(req, kind === 'artwork' ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES);
         sendJson(res, 200, publicMeta(await store.setImage(p.id, kind, body)));
       }),
       route('DELETE', `/api/projects/:id/${kind}`, async (_req, res, p) => {
@@ -310,7 +315,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const port = Number(process.env.PORT ?? 5173);
   const staticDir = process.env.STATIC_DIR === '' ? null : resolve(process.env.STATIC_DIR ?? 'dist');
   startServer(port, { dataDir: process.env.DATA_DIR ?? 'data', staticDir: staticDir && existsSync(staticDir) ? staticDir : null })
-    .then(() => process.stdout.write(`Conversation Visualizer running at http://localhost:${port}\n`))
+    .then(() => process.stdout.write(`Project Visualizer running at http://localhost:${port}\n`))
     .catch((err: unknown) => {
       process.stderr.write(`Could not start server: ${err instanceof Error ? err.message : String(err)}\n`);
       process.exit(1);

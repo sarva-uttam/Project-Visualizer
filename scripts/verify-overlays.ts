@@ -4,7 +4,7 @@
 // verifies that the only pixels that differ are inside the expected text box
 // (top left) and trademark box (bottom right), and that the trademark's
 // transparent area stays transparent. Also checks the trademark opacity
-// (default 85%, and 100%) and the Chrome Green bottom vignette (dark green at
+// (default 85%, and 100%) and the Green Screen bottom vignette (dark green at
 // the bottom, untouched at the waveform, uniform green at 0%).
 // Results go to test-results/overlays/.
 //
@@ -148,7 +148,7 @@ async function main(): Promise<boolean> {
       return file;
     };
 
-    const scene: SceneSettings = { ...DEFAULT_SCENE, text: OVERLAY_TEXT };
+    const scene: SceneSettings = { ...DEFAULT_SCENE, background: 'artwork', text: OVERLAY_TEXT };
     await fetch(`${api}/trademark`, { method: 'PUT', body: new Uint8Array(trademarkImage('png')), headers: H });
     const withOverlays = await exportWith(scene, 'with-overlays.mp4');
     const fullOpacity = await exportWith({ ...scene, text: '', trademarkOpacity: 1 }, 'trademark-full-opacity.mp4');
@@ -193,7 +193,7 @@ async function main(): Promise<boolean> {
     check(mixErr < 8, 'trademark is drawn at 85% opacity by default', `disc centre rgb(${a[ci]}, ${a[ci + 1]}, ${a[ci + 2]}); expected ≈ rgb(${mix.map(Math.round).join(', ')})`);
     check(f[ci] > 235 && Math.abs(f[ci + 1] - 45) < 15, 'opacity 100% draws the logo at full strength', `disc centre rgb(${f[ci]}, ${f[ci + 1]}, ${f[ci + 2]}); logo is rgb(255, 45, 85)`);
 
-    // Chrome Green vignette, without artwork so the green is plain.
+    // Green Screen vignette, without artwork so the green is plain.
     await fetch(`${api}/artwork`, { method: 'DELETE', headers: H });
     await fetch(`${api}/trademark`, { method: 'DELETE', headers: H });
     const green: SceneSettings = { ...DEFAULT_SCENE, background: 'green' };
@@ -208,7 +208,7 @@ async function main(): Promise<boolean> {
     const midG = at(vig, (vignetteTop(green) + CANVAS_HEIGHT) / 2)[1];
     const topG = at(vig, vignetteTop(green) - 4)[1];
     const wg = waveformGeometry(green.waveform);
-    const lineGap = wg.y - wg.amplitude - 30; // just above the tallest bar
+    const lineGap = wg.y - wg.amplitude - 30; // just above the tallest wave
     check(bottomG < 110, 'green vignette is clearly dark at the bottom edge', `bottom G=${bottomG} (plain green is 177)`);
     check(midG < bottomG + 120 && midG > bottomG, 'vignette fades smoothly upward', `G bottom ${bottomG} → middle ${midG} → top ${topG}`);
     check(Math.abs(topG - 177) <= 4 && Math.abs(at(vig, lineGap)[1] - 177) <= 4, 'vignette is gone before the waveform', `G just above vignette ${topG}, near waveform ${at(vig, lineGap)[1]}`);

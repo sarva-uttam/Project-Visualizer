@@ -10,6 +10,8 @@ import type { AddressInfo } from 'node:net';
 import { createCanvas } from '@napi-rs/canvas';
 import { startServer } from '../server/main.ts';
 import { ffmpeg } from '../server/ffmpeg.ts';
+import { renderTrack } from '../src/shared/track.ts';
+import { decodeWav } from '../src/shared/wav.ts';
 import { writeFixture } from '../scripts/make-fixture.ts';
 import { optionsFromFixture, verifyExport } from '../scripts/verify-export.ts';
 
@@ -28,6 +30,17 @@ const post = (path: string, body: BodyInit, headers: Record<string, string> = {}
 async function monoPcm(file: string): Promise<Float32Array> {
   const { stdout } = await ffmpeg(['-i', file, '-vn', '-ac', '1', '-ar', '48000', '-f', 'f32le', 'pipe:1']);
   return new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.byteLength));
+}
+
+/** Correlation (1 = same sound) at zero delay. */
+function similarity(a: ArrayLike<number>, b: ArrayLike<number>): number {
+  let [dot, ea, eb] = [0, 0, 0];
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    dot += a[i] * b[i];
+    ea += a[i] * a[i];
+    eb += b[i] * b[i];
+  }
+  return dot / Math.sqrt(ea * eb);
 }
 
 async function waitForJob(id: string): Promise<Record<string, unknown>> {
@@ -178,13 +191,13 @@ describe('static UI serving', () => {
 });
 
 describe('import', () => {
-  test('rejects non-MP3 names and undecodable data with a clear message', async () => {
+  test('rejects other file types and undecodable data with a clear message', async () => {
     const wrongName = await post('/api/projects?filename=song.wav', mp3);
     expect(wrongName.status).toBe(400);
     expect((await json(wrongName)).error).toMatch(/MP3/);
     const garbage = await post('/api/projects?filename=broken.mp3', new Blob([new Uint8Array(4096).fill(7)]));
     expect(garbage.status).toBe(400);
-    expect((await json(garbage)).error).toMatch(/readable audio|decode/i);
+    expect((await json(garbage)).error).toMatch(/could not be decoded.*not really an MP3/);
   });
 
   test('imports the fixture and reports filename + duration', async () => {
@@ -208,9 +221,21 @@ describe('import', () => {
     expect(outOfRange.status).toBe(416);
   });
 
-  test('serves overview peaks (one byte per 10 ms)', async () => {
-    const res = await fetch(`${base}/api/projects/${projectId}/peaks`);
-    expect((await res.arrayBuffer()).byteLength).toBe(2300);
+  test('imports M4A (AAC) and names a codec it cannot decode', async () => {
+    const m4a = join(dir, 'clip.m4a');
+    await ffmpeg(['-y', '-i', join(dir, 'fixture', 'conversation.mp3'), '-t', '3', '-c:a', 'aac', m4a]);
+    const res = await post('/api/projects?filename=clip.m4a', new Blob([readFileSync(m4a)]));
+    expect(res.status).toBe(201);
+    const meta = await json(res);
+    expect(meta.duration).toBeCloseTo(3, 1);
+    const wav = await (await fetch(`${base}/api/projects/${meta.id}/original.wav`)).arrayBuffer();
+    expect(decodeWav(new Uint8Array(wav)).channels[0].length).toBe(Math.round((meta.duration as number) * 48000));
+    // The same file claiming copy-protected audio.
+    const bytes = readFileSync(m4a);
+    bytes.write('drms', bytes.indexOf('stsd') + 16, 'latin1');
+    const locked = await post('/api/projects?filename=locked.m4a', new Blob([bytes]));
+    expect(locked.status).toBe(400);
+    expect((await json(locked)).error).toMatch(/copy-protected AAC/);
   });
 });
 
@@ -251,12 +276,97 @@ describe('projects and artwork', () => {
 });
 
 describe('export', () => {
-  const scene = { background: 'black', vignette: 0.85, framing: { zoom: 1.2, offsetX: 0.3, offsetY: 0 } };
+  const scene = { background: 'artwork', vignette: 0.85, framing: { zoom: 1.2, offsetX: 0.3, offsetY: 0 } };
 
   test('rejects a body that is not JSON', async () => {
     const res = await post(`/api/projects/${projectId}/export`, 'not json', { 'content-type': 'application/json' });
     expect(res.status).toBe(400);
     expect((await json(res)).error).toMatch(/JSON/);
+  });
+
+  test('rejects an edit list that does not fit the recording', async () => {
+    const res = await post(`/api/projects/${projectId}/export`, JSON.stringify({ scene, clips: [{ start: 0, end: 99 * 48000 }] }), { 'content-type': 'application/json' });
+    expect(res.status).toBe(400);
+    expect((await json(res)).error).toMatch(/edit list/);
+  });
+
+  test('exports the edit and the radio effect: the MP4 sounds like the rendered track, not the original', async () => {
+    const clips = [{ start: 0, end: 3 * 48000 }, { start: 8 * 48000, end: 10 * 48000 }];
+    const radio = { enabled: true, strength: 100 };
+    const start = await json(await post(`/api/projects/${projectId}/export`, JSON.stringify({ scene, clips, radio }), { 'content-type': 'application/json' }));
+    expect(start.totalFrames).toBe(150);
+    expect(await waitForJob(start.id as string)).toMatchObject({ status: 'done' });
+    const mp4 = join(dir, 'edited.mp4');
+    writeFileSync(mp4, Buffer.from(await (await fetch(`${base}/api/exports/${start.id}/file`)).arrayBuffer()));
+    const exported = await monoPcm(mp4);
+    const source = decodeWav(readFileSync(join(dir, 'data', 'projects', projectId, 'original.wav')));
+    const wet = renderTrack(source, clips, radio).channels[0];
+    const dry = renderTrack(source, clips, { ...radio, enabled: false }).channels[0];
+    expect(wet.length).toBe(5 * 48000);
+    expect(similarity(exported, wet)).toBeGreaterThan(0.98);
+    expect(similarity(exported, dry)).toBeLessThan(similarity(exported, wet) - 0.02);
+    expect(similarity(exported.subarray(139200, 148800), wet.subarray(139200, 148800))).toBeGreaterThan(0.95); // around the join
+  });
+
+  test('speed: the MP4 gets the new length and sounds like the rendered track', async () => {
+    const clips = [{ start: 0, end: 3 * 48000 }, { start: 8 * 48000, end: 11 * 48000 }];
+    const radio = { enabled: true, strength: 60 };
+    for (const speed of [{ rate: 1.5, preservePitch: true }, { rate: 0.75, preservePitch: false }]) {
+      const start = await json(await post(`/api/projects/${projectId}/export`, JSON.stringify({ scene, clips, radio, speed }), { 'content-type': 'application/json' }));
+      expect(start.totalFrames).toBe((6 / speed.rate) * 30);
+      expect(await waitForJob(start.id as string)).toMatchObject({ status: 'done' });
+      const mp4 = join(dir, 'speed.mp4');
+      writeFileSync(mp4, Buffer.from(await (await fetch(`${base}/api/exports/${start.id}/file`)).arrayBuffer()));
+      const source = decodeWav(readFileSync(join(dir, 'data', 'projects', projectId, 'original.wav')));
+      expect(similarity(await monoPcm(mp4), renderTrack(source, clips, radio, speed).channels[0])).toBeGreaterThan(0.98);
+    }
+  });
+
+  test('background video: loops at its own speed, is framed, stays silent, and survives being replaced mid-export', async () => {
+    const put = (body: Uint8Array): Promise<Response> => fetch(`${base}/api/projects/${projectId}/artwork`, { method: 'PUT', body: new Blob([new Uint8Array(body)]), headers: H });
+    // 45 frames; brightness counts them on the left half, the right half is the opposite. Loud 3 kHz tone.
+    const grey = '40+4*N';
+    const make = async (file: string, codec: string[]): Promise<Buffer> => {
+      await ffmpeg(['-y', '-f', 'lavfi', '-i', `nullsrc=s=640x360:r=30:d=1.5,format=yuv420p,geq=lum='if(lt(X,320),${grey},255-(${grey}))':cb=128:cr=128`, '-f', 'lavfi', '-i', 'sine=f=3000:d=1.5', '-af', 'volume=8', '-shortest', ...codec, file]);
+      return readFileSync(file);
+    };
+    const videos = { webm: await make(join(dir, 'loop.webm'), ['-c:v', 'libvpx', '-b:v', '4M', '-c:a', 'libopus']), mp4: await make(join(dir, 'loop.mp4'), ['-c:v', 'libx264', '-crf', '10', '-c:a', 'aac']) };
+    const clips = [{ start: 0, end: 6 * 48000 }];
+    for (const [type, bytes] of Object.entries(videos)) {
+      const info = await json(await put(bytes));
+      expect(info.artwork, type).toMatchObject({ width: 640, height: 360, frames: 45 });
+      const left = { background: 'artwork', vignette: 0, framing: { zoom: 1, offsetX: -1, offsetY: 0 } };
+      const start = await json(await post(`/api/projects/${projectId}/export`, JSON.stringify({ scene: left, clips, speed: { rate: 1.5 } }), { 'content-type': 'application/json' }));
+      expect((await json(await put(createCanvas(8, 8).toBuffer('image/png')))).artwork).not.toHaveProperty('frames');
+      expect(await waitForJob(start.id as string), type).toMatchObject({ status: 'done', totalFrames: 120, error: null });
+      const mp4 = join(dir, `looped-${type}.mp4`);
+      writeFileSync(mp4, Buffer.from(await (await fetch(`${base}/api/exports/${start.id}/file`)).arrayBuffer()));
+      const { stdout } = await ffmpeg(['-i', mp4, '-vf', 'crop=200:200:400:300,scale=1:1:flags=area,format=gray', '-f', 'rawvideo', 'pipe:1']);
+      const brightness = [...stdout];
+      expect(brightness).toHaveLength(120);
+      const shown = brightness.map((v) => Math.round(((v * 219) / 255 + 16 - 40) / 4));
+      const full = brightness.map((v) => Math.round((v - 40) / 4));
+      const expected = Array.from({ length: 120 }, (_v, n) => n % 45);
+      const errors = (got: number[]): number => got.filter((v, n) => v !== expected[n]).length;
+      expect(Math.min(errors(shown), errors(full)), `${type}: ${shown.join(' ')} | ${full.join(' ')}`).toBe(0);
+      // Only the recording is heard: it matches the rendered track, which has no tone in it.
+      const source = decodeWav(readFileSync(join(dir, 'data', 'projects', projectId, 'original.wav')));
+      expect(similarity(await monoPcm(mp4), renderTrack(source, clips, { enabled: false, strength: 1 }, { rate: 1.5, preservePitch: true }).channels[0])).toBeGreaterThan(0.98);
+    }
+  });
+
+  test('refuses broken videos, sound-only MP4s and other formats with a clear message', async () => {
+    const error = async (body: Uint8Array): Promise<unknown> => {
+      const res = await fetch(`${base}/api/projects/${projectId}/artwork`, { method: 'PUT', body: new Blob([new Uint8Array(body)]), headers: H });
+      expect(res.status).toBe(400);
+      return (await json(res)).error;
+    };
+    const mp4 = readFileSync(join(dir, 'loop.mp4'));
+    expect(await error(mp4.subarray(0, 2000))).toMatch(/could not be read|no picture|empty/);
+    const mov = Buffer.from(mp4);
+    mov.write('qt  ', 8, 'latin1');
+    expect(await error(mov)).toMatch(/MP4 or WebM video/);
+    expect(await error(readFileSync(join(dir, 'clip.m4a')))).toMatch(/no picture/);
   });
 
   test('can be cancelled, leaving no file', async () => {
@@ -288,15 +398,9 @@ describe('export', () => {
     // The MP4 carries the imported audio unchanged (apart from AAC coding), with no offset.
     const original = await monoPcm(join(dir, 'data', 'projects', projectId, 'original.wav'));
     const exported = await monoPcm(mp4);
-    const n = Math.min(original.length, exported.length);
-    let dot = 0, ea = 0, eb = 0;
-    for (let i = 0; i < n; i++) {
-      dot += original[i] * exported[i];
-      ea += original[i] * original[i];
-      eb += exported[i] * exported[i];
-    }
-    expect(dot / Math.sqrt(ea * eb)).toBeGreaterThan(0.98);
-    expect(Math.abs(10 * Math.log10(eb / ea))).toBeLessThan(0.5); // same loudness (dB)
+    expect(similarity(original, exported)).toBeGreaterThan(0.98);
+    const energy = (x: Float32Array): number => x.reduce((sum, v) => sum + v * v, 0);
+    expect(Math.abs(10 * Math.log10(energy(exported) / energy(original)))).toBeLessThan(0.5); // same loudness (dB)
 
     // Negative control: shift the audio by 250 ms; the sync check must fail.
     const shifted = join(dir, 'shifted.mp4');

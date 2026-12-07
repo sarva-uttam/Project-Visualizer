@@ -1,168 +1,267 @@
-// Wires the editor together: import, playback, preview, scene and export.
-import type { VisualData } from '../shared/visual.ts';
-import { defaultSpeakers } from '../shared/speakers.ts';
-import type { Engine } from './engine/types.ts';
-import { ServerEngine } from './engine/server-engine.ts';
+// Wires the editor together: import, playback, editing, preview and export.
+import { editedLength, newHistory } from '../shared/edits.ts';
+import { IMAGE_TOO_LARGE, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, MEDIA_HEADER_BYTES, VIDEO_TOO_LARGE, WRONG_BACKGROUND_TYPE, detectImageType, detectVideoType, isAudioName, wrongAudioType } from '../shared/files.ts';
+import type { ImageKind } from './api.ts';
 import { byId, errorMessage, formatTime } from './dom.ts';
+import { EditTools } from './edit-tools.ts';
+import { AudioClient } from './engine/audio-client.ts';
+import { ServerEngine } from './engine/server-engine.ts';
+import type { Engine } from './engine/types.ts';
+import { ExportPanel } from './export-panel.ts';
 import { Player } from './player.ts';
 import { Preview } from './preview.ts';
-import { Store, initialState, type AppState } from './state.ts';
+import { SettingsPanel } from './settings-panel.ts';
+import { Store, heardRate, initialState } from './state.ts';
 import { Timeline } from './timeline.ts';
-import { SpeakersPanel } from './speakers-panel.ts';
-import { SegmentsPanel } from './segments-panel.ts';
-import { ScenePanel } from './scene-panel.ts';
-import { ExportPanel } from './export-panel.ts';
-import type { ImageKind } from './api.ts';
+import { VideoPlayback } from './video-playback.ts';
 
-const MAX_ARTWORK_BYTES = 40 * 1024 * 1024;
-const ARTWORK_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
-
-// The GitHub Pages build runs everything in the browser; `npm start` uses the local server.
-const engine: Engine =
-  import.meta.env.VITE_ENGINE === 'browser' ? new (await import('./engine/browser-engine.ts')).BrowserEngine() : new ServerEngine();
-byId('privacy-note').textContent = engine.privacyNote;
+const MEDIA_NAME = /\.(jpe?g|png|webp|mp4|webm)$/i;
+const NUDGE_SECONDS = 0.5;
 
 const store = new Store(initialState);
 const player = new Player();
-/** Waveform data of the imported audio: the same audio that plays and is exported. */
-let visual: VisualData | null = null;
-let visualVersion = 0; // bumps whenever a new file is imported
-const newId = (): string => crypto.randomUUID();
+const audio = new AudioClient(player);
+// The GitHub Pages build decodes and exports in the browser; `npm start` uses the local server.
+const engine: Engine = import.meta.env.VITE_ENGINE === 'browser' ? new (await import('./engine/browser-engine.ts')).BrowserEngine(audio) : new ServerEngine();
+byId('privacy-note').textContent = engine.privacyNote;
 
 const preview = new Preview(
   byId<HTMLCanvasElement>('preview'),
-  {
-    scene: () => store.state.scene,
-    time: () => player.displayTime,
-    visual: () => visual,
-    visualKey: () => String(visualVersion),
-  },
+  { scene: () => store.state.scene, time: () => audio.time, visual: () => audio.visual },
   (offsetX, offsetY) => store.update((s) => ({ scene: { ...s.scene, framing: { ...s.scene.framing, offsetX, offsetY } } })),
 );
-const seek = (t: number): void => player.seek(Math.max(0, Math.min(t, store.state.project?.duration ?? 0)));
-const timeline = new Timeline(byId('timeline'), store, () => player.currentTime, seek, newId);
-new SpeakersPanel(byId('speakers-panel'), store, newId);
-const segmentsPanel = new SegmentsPanel(byId('segments-panel'), byId('timeline-toolbar'), store, () => player.currentTime, seek, newId);
-const scenePanel = new ScenePanel(byId('scene-panel'), store, uploadImage, removeImage);
+
+const scroll = byId<HTMLInputElement>('scroll');
+const playhead = (): number => audio.playhead;
+const seek = (samples: number): void => audio.seek(samples);
+const timeline = new Timeline(byId('timeline'), store, {
+  playhead,
+  seek,
+  playing: () => player.playing,
+  trim: (id, edge, position) => tools.trim(id, edge, position),
+  viewChanged: (position, scrollable) => {
+    scroll.hidden = !scrollable;
+    if (document.activeElement !== scroll || player.playing) scroll.value = String(Math.round(position * 1000));
+  },
+});
+const tools = new EditTools(byId('timeline-toolbar'), store, { playhead, seek, edited: (clips, position) => audio.setEdit(clips, position) }, (zoom) => timeline.setZoom(zoom));
+scroll.addEventListener('input', () => timeline.setScroll(Number(scroll.value) / 1000));
+
+const settings = new SettingsPanel(byId('settings-panel'), store, { use: useImage, remove: removeImage });
 new ExportPanel(byId('export-panel'), store, engine);
+store.subscribe((s, previous) => {
+  if (s.radio !== previous.radio) audio.setRadio(s.radio);
+  if (s.speed !== previous.speed) audio.setSpeed(s.speed);
+});
 
 // ---------- Import ----------
 const importError = byId('import-error');
+const importStatus = byId('import-status');
 const dropzone = byId('dropzone');
+/** Your background and trademark files, so the branding carries over when you open the next recording. */
+let imageFiles: Readonly<Partial<Record<ImageKind, File>>> = {};
+let importing = false;
+/** The background or trademark change in progress. A new recording waits for it, so it cannot end up in the wrong project. */
+let mediaWork: Promise<unknown> = Promise.resolve();
 
 async function importFile(file: File): Promise<void> {
+  if (importing) return;
   importError.textContent = '';
-  if (!/\.mp3$/i.test(file.name)) {
-    importError.textContent = `“${file.name}” is not an MP3. Please choose a .mp3 file.`;
+  if (!isAudioName(file.name)) {
+    importError.textContent = wrongAudioType(file.name);
     return;
   }
-  dropzone.classList.add('busy');
-  importError.textContent = 'Decoding…';
+  importing = true;
+  player.pause();
+  document.body.classList.add('busy');
+  importStatus.textContent = `Reading ${file.name}…`;
   try {
-    const imported = await engine.importAudio(file);
-    const project = imported.info;
-    visual = imported.visual;
-    visualVersion++;
-    store.update({
-      project,
-      speakers: defaultSpeakers(),
-      segments: [],
-      selectedId: null,
-      markIn: null,
-      markSpeakerId: 'host',
-    });
-    player.load(imported.audioUrl);
-    preview.invalidate();
-    await preview.setImage('artwork', null);
-    await preview.setImage('trademark', null);
-    timeline.setPeaks(imported.peaks);
-    importError.textContent = '';
+    await mediaWork;
+    const { info, source } = await engine.importAudio(file);
+    const length = source.channels[0].length;
+    const peaks = await audio.load(source);
+    const edits = newHistory([{ id: crypto.randomUUID(), start: 0, end: length }]);
+    store.update({ project: info, edits, selection: null });
+    tools.say('');
+    timeline.setPeaks(peaks);
+    timeline.setZoom(0);
+    audio.setEdit(edits.present, 0);
     dropzone.hidden = true;
     byId('editor').hidden = false;
+    byId('open-another').hidden = false;
+    await restoreImages();
   } catch (err) {
     importError.textContent = errorMessage(err);
   } finally {
-    dropzone.classList.remove('busy');
+    importing = false;
+    importStatus.textContent = '';
+    document.body.classList.remove('busy');
   }
 }
 
-byId<HTMLInputElement>('audio-input').addEventListener('change', (e) => {
-  const input = e.target as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = '';
-  if (file) void importFile(file);
-});
+async function restoreImages(): Promise<void> {
+  const { framing } = store.state.scene;
+  for (const kind of ['artwork', 'trademark'] as const) {
+    const file = imageFiles[kind];
+    if (file) await settings.runImage(kind, () => storeMedia(kind, file));
+  }
+  store.update((s) => ({ scene: { ...s.scene, framing } }));
+}
+
+for (const id of ['audio-input', 'audio-input-2']) {
+  byId<HTMLInputElement>(id).addEventListener('change', (e) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    input.blur(); // so Space plays instead of reopening the picker
+    if (file) void importFile(file);
+  });
+}
 window.addEventListener('dragover', (e) => {
   e.preventDefault();
-  dropzone.classList.add('over');
+  document.body.classList.add('over');
 });
-window.addEventListener('dragleave', () => dropzone.classList.remove('over'));
+window.addEventListener('dragleave', (e) => {
+  if (!e.relatedTarget) document.body.classList.remove('over');
+});
 window.addEventListener('drop', (e) => {
   e.preventDefault();
-  dropzone.classList.remove('over');
+  document.body.classList.remove('over');
   const file = e.dataTransfer?.files?.[0];
   if (!file) return;
-  if (/\.(jpe?g|png|webp)$/i.test(file.name) && store.state.project) void scenePanel.runImage('artwork', () => uploadImage('artwork', file));
+  if (MEDIA_NAME.test(file.name) && store.state.project) void settings.runImage('artwork', () => useImage('artwork', file));
   else void importFile(file);
 });
 
-// ---------- Artwork and trademark ----------
-async function uploadImage(kind: ImageKind, file: File): Promise<void> {
-  const project = store.state.project;
-  if (!project) return;
-  const what = kind === 'artwork' ? 'Artwork' : 'The trademark image';
-  if (!ARTWORK_TYPES.includes(file.type) && !/\.(jpe?g|png|webp)$/i.test(file.name)) throw new Error(`${what} must be a JPG, PNG or WebP image.`);
-  if (file.size > MAX_ARTWORK_BYTES) throw new Error('That image is larger than 40 MB.');
-  const { info: updated, url } = await engine.setImage(kind, file);
-  await preview.setImage(kind, updated[kind] ? url : null);
-  store.update((s) => ({
-    project: updated,
-    scene: kind === 'artwork' ? { ...s.scene, framing: { zoom: 1, offsetX: 0, offsetY: 0 } } : s.scene,
-  }));
+// ---------- Background and trademark ----------
+async function isVideoFile(kind: ImageKind, file: File): Promise<boolean> {
+  const header = new Uint8Array(await file.slice(0, MEDIA_HEADER_BYTES).arrayBuffer());
+  const video = kind === 'artwork' && detectVideoType(header) !== null;
+  if (!video && !detectImageType(header)) throw new Error(kind === 'artwork' ? WRONG_BACKGROUND_TYPE : 'The trademark must be a JPG, PNG or WebP image.');
+  if (video && file.size > MAX_VIDEO_BYTES) throw new Error(VIDEO_TOO_LARGE);
+  if (!video && file.size > MAX_IMAGE_BYTES) throw new Error(IMAGE_TOO_LARGE);
+  return video;
 }
 
-async function removeImage(kind: ImageKind): Promise<void> {
+async function storeVideo(file: File): Promise<void> {
+  const { BackgroundVideo } = await import('./engine/background-video.ts');
+  const video = await BackgroundVideo.open(file);
+  try {
+    const project = await engine.setVideo(file, video.details);
+    preview.setVideo(new VideoPlayback(video, (err) => settings.showImageError('artwork', err)));
+    store.update({ project });
+  } catch (err) {
+    video.close();
+    throw err;
+  }
+}
+
+async function storeMedia(kind: ImageKind, file: File): Promise<void> {
+  if (await isVideoFile(kind, file)) return storeVideo(file);
+  const { info, url } = await engine.setImage(kind, file);
+  await preview.setImage(kind, info[kind] ? url : null);
+  store.update({ project: info });
+}
+
+/** Runs background and trademark changes one after the other. */
+function queueMedia(task: () => Promise<void>): Promise<void> {
+  if (importing) return Promise.reject(new Error('Wait until the recording is open, then try again.'));
+  const done = mediaWork.then(task);
+  mediaWork = done.catch(() => undefined); // reported by whoever asked for it
+  return done;
+}
+
+function useImage(kind: ImageKind, file: File): Promise<void> {
+  return queueMedia(() => applyImage(kind, file));
+}
+
+function removeImage(kind: ImageKind): Promise<void> {
+  return queueMedia(() => clearImage(kind));
+}
+
+async function applyImage(kind: ImageKind, file: File): Promise<void> {
   if (!store.state.project) return;
-  const updated = await engine.clearImage(kind);
+  await storeMedia(kind, file);
+  imageFiles = { ...imageFiles, [kind]: file };
+  if (kind === 'artwork') store.update((s) => ({ scene: { ...s.scene, background: 'artwork', framing: { zoom: 1, offsetX: 0, offsetY: 0 } } }));
+}
+
+async function clearImage(kind: ImageKind): Promise<void> {
+  if (!store.state.project) return;
+  const project = await engine.clearImage(kind);
   await preview.setImage(kind, null);
-  store.update({ project: updated });
+  imageFiles = { ...imageFiles, [kind]: undefined };
+  store.update((s) => ({ project, scene: kind === 'artwork' ? { ...s.scene, background: 'black' } : s.scene }));
 }
 
 // ---------- Transport ----------
 const playButton = byId<HTMLButtonElement>('play');
 const timeLabel = byId('time');
 
-playButton.addEventListener('click', () => void player.toggle());
-player.addEventListener('statechange', () => (playButton.textContent = player.playing ? 'Pause' : 'Play'));
-function paintStatus(state: AppState): void {
-  const name = state.project ? `${state.project.filename} · ${formatTime(state.project.duration)}` : '';
-  byId('file-info').textContent = name;
-}
-store.subscribe(paintStatus);
+let shownAudioError: string | null = null;
 
-const zoom = byId<HTMLInputElement>('zoom');
-const scroll = byId<HTMLInputElement>('scroll');
-zoom.addEventListener('input', () => timeline.setZoom(Number(zoom.value)));
-scroll.addEventListener('input', () => timeline.setScroll(Number(scroll.value) / 1000));
+const canToggle = (): boolean => player.playing || (!audio.status.preparing && !audio.status.error);
+const togglePlay = (): void => {
+  if (canToggle()) void player.toggle();
+};
+
+function paintTransport(): void {
+  const { preparing, error } = audio.status;
+  // A speed change keeps the old version playing until the new one is ready.
+  playButton.textContent = player.playing ? 'Pause' : preparing ? 'Updating…' : 'Play';
+  playButton.disabled = !canToggle();
+  if (error !== shownAudioError) importError.textContent = error ?? '';
+  shownAudioError = error;
+}
+player.addEventListener('statechange', paintTransport);
+audio.addEventListener('statechange', paintTransport);
+playButton.addEventListener('click', togglePlay);
+byId('to-start').addEventListener('click', () => seek(0));
+
+/** Length of the finished video. */
+const finishedSeconds = (): number => editedLength(store.state.edits.present) / heardRate(store.state);
+store.subscribe(({ project }) => {
+  byId('file-info').textContent = project ? `${project.filename} · ${formatTime(finishedSeconds())}` : '';
+});
+
+/** Keys that act on the timeline; returns false for anything else. */
+function handleKey(e: KeyboardEvent): boolean {
+  const key = e.key.toLowerCase();
+  if (e.ctrlKey || e.metaKey) {
+    if (key === 'z') e.shiftKey ? tools.redo() : tools.undo();
+    else if (key === 'y') tools.redo();
+    else return false;
+    return true;
+  }
+  if (e.altKey) return false;
+  if (key === ' ') togglePlay();
+  else if (key === 's') tools.split();
+  else if (key === 'delete' || key === 'backspace') tools.cut();
+  else if (key === 'home') seek(0);
+  else if (key === 'escape') store.update({ selection: null });
+  else if (key === 'arrowleft') tools.nudge(-NUDGE_SECONDS, e.shiftKey);
+  else if (key === 'arrowright') tools.nudge(NUDGE_SECONDS, e.shiftKey);
+  else return false;
+  return true;
+}
 
 document.addEventListener('keydown', (e) => {
+  if (!store.state.project) return;
   const target = e.target as HTMLElement;
-  if (target.closest('input, select, textarea') || !store.state.project) return;
-  if (e.code === 'Space') {
-    e.preventDefault();
-    void player.toggle();
-  } else if (e.key === 'm' || e.key === 'M') segmentsPanel.markAtPlayhead();
-  else if (e.key === 's' || e.key === 'S') segmentsPanel.splitAtPlayhead();
-  else if (e.key === 'Delete' || e.key === 'Backspace') segmentsPanel.deleteSelected();
+  if (target.closest('textarea, input[type="color"], summary')) return;
+  // Sliders keep their arrow keys, switches and buttons their Space bar.
+  if (target.closest('input[type="range"]') && /^(Arrow|Home)/.test(e.key)) return;
+  if (target.closest('button, a, input[type="checkbox"], input[type="file"]') && e.key === ' ') return;
+  const heldDown = e.repeat && e.key === ' '; // holding Space must not flicker between play and pause
+  if (heldDown || handleKey(e)) e.preventDefault();
 });
 
 function frame(): void {
-  const duration = store.state.project?.duration ?? 0;
-  timeLabel.textContent = `${formatTime(player.currentTime)} / ${formatTime(duration)}`;
+  timeLabel.textContent = `${formatTime(audio.playhead / heardRate(store.state))} / ${formatTime(finishedSeconds())}`;
   timeline.draw();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
 
 // Read-only hook for automated end-to-end tests.
-Object.assign(window, { __cv: { store, player, preview, getVisual: () => visual } });
+Object.assign(window, { __cv: { store, player, audio, preview } });
